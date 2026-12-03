@@ -245,8 +245,6 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
 
             enqueue_disable_sniff_policy(handle);
             gap_sniff_mode_exit(handle);
-            // Solicitar baja latencia de polling baseband (4 ms) para PS3 / PS4 / HID Classic
-            gap_qos_set(handle, HCI_SERVICE_TYPE_BEST_EFFORT, 0, 0, 4000, 4000);
 
             // Evitar Scatternet cuando coexisten mandos (Nintendo + PS4/PS3): mantener Pico W como Master
             if (gap_get_role(handle) == HCI_ROLE_SLAVE) {
@@ -346,15 +344,10 @@ static void bp32_plat_init(int argc, const char** argv) {
 }
 
 static void bp32_plat_on_init_complete(void) {
-    // Política Bluetooth de baja latencia: sin Sniff Mode, flush rápido (20 ms) y Pico W como Master único
+    // Política Bluetooth de baja latencia: sin Sniff Mode y Pico W como Master único
     gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
     gap_set_allow_role_switch(false);
-    gap_enable_link_watchdog(20);
     gap_set_page_scan_activity(0x0200, 0x0024);
-
-    // Reducir ciclo de escaneo BLE (25% vs 100% por defecto) y ajustar intervalo BLE a 7.5-11.25 ms
-    gap_set_scan_parameters(0, 96, 24);
-    gap_set_connection_parameters(96, 24, 6, 9, 0, 300, 0, 0);
 
     g_hci_event_callback.callback = &bt_hci_event_handler;
     hci_add_event_handler(&g_hci_event_callback);
@@ -407,7 +400,6 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     if (d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR && d->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
         enqueue_disable_sniff_policy(d->conn.handle);
         gap_sniff_mode_exit(d->conn.handle);
-        gap_qos_set(d->conn.handle, HCI_SERVICE_TYPE_BEST_EFFORT, 0, 0, 4000, 4000);
         if (gap_get_role(d->conn.handle) == HCI_ROLE_SLAVE) {
             gap_request_role(d->conn.btaddr, HCI_ROLE_MASTER);
         }

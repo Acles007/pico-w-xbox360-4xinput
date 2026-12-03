@@ -74,10 +74,13 @@ static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
         send_ready_xinput_reports();
     }
 
-    // Recuperación USB suave si la Pico W estaba enchufada en Retail antes de finalizar ABadAvatar
-    if (!tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting) {
-        if (now_ms >= 6000u && (now_ms - g_last_usb_reconnect_ms) >= 4500u) {
+    // Recuperación USB acotada (máx. 8 reintentos en los primeros ~45 s) si estaba enchufada en Retail antes de ABadAvatar
+    static uint8_t usb_reconnect_attempts = 0;
+    if (tud_mounted() && !tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting &&
+        usb_reconnect_attempts < 8u) {
+        if (now_ms >= 8000u && (now_ms - g_last_usb_reconnect_ms) >= 5000u) {
             g_last_usb_reconnect_ms = now_ms;
+            usb_reconnect_attempts++;
             g_usb_reconnecting = true;
             tud_disconnect();
             btstack_run_loop_set_timer_handler(&g_usb_reconnect_timer, usb_reconnect_timer_handler);

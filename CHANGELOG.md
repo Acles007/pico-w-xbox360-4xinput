@@ -2,6 +2,20 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.0.1] - 2026-12-02
+
+### Corregido (Regresión Crítica de Vinculación / Emparejamiento Bluetooth)
+- **Corregido fallo total al emparejar y conectar mandos (`bluepad32_xinput_bridge.c`):**
+  - **Eliminado `gap_enable_link_watchdog(20)`:** En BTstack (`hci.c`), el *automatic flush timeout* (`20 ms`) no solo descarta paquetes, sino que al recibir `HCI_EVENT_FLUSH_OCCURRED` cierra de inmediato la conexión (`SEND_DISCONNECT`) durante el intercambio lento de SSP, lectura de nombre remoto o descriptor HID SDP.
+  - **Eliminado `gap_qos_set(4000 us)` al conectar (`HCI_EVENT_CONNECTION_COMPLETE` / `device_ready`):** Evita enviar `HCI_QoS_Setup` antes o durante el handshake de autenticación/LMP que numerosos mandos y clones PS3/PS4 rechazan o bloquean al emparejar.
+  - **Restaurados parámetros nativos de escaneo/conexión BLE de Bluepad32:** Se eliminaron `gap_set_scan_parameters` y `gap_set_connection_parameters` personalizados que interferían con la detección y conexión inicial de mandos BLE (Xbox Series, Joy-Con/Switch, BLE genéricos).
+- **Reconexión USB acotada para `ABadAvatar` (`main.c`):**
+  - El ciclo de reconexión suave (`tud_disconnect`/`tud_connect`) ahora solo se ejecuta cuando el host enumeró (`tud_mounted()`), aún no hay actividad XInput y hasta un máximo de **8 reintentos** en los primeros `~45 s`, evitando reinicios USB infinitos al usar cargador o PC sin juego abierto.
+- **Mantenido de `v1.0.0`:** Pipeline USB a `1000 Hz` (`bInterval = 1 ms`), reenvío inmediato con `g_report_dirty[]`, pausa de *Inquiry/BLE scan* a los `10 s` tras conectar un mando (reactivable con `Back + Start` 800 ms), sin *Sniff Mode*, Master único y arranque seguro en `ABadAvatar`.
+- **Binarios (`v1.0.1`):**
+  - `Pico4XInputPlugin.xex`
+  - `pico_bluepad32_4xinput.uf2` (en GitHub Releases `v1.0.1`)
+
 ## [v1.0.0] - 2026-12-02
 
 ### Corregido y Optimizado (Latencia Ultra-Baja + Arranque Seguro `ABadAvatar`)
