@@ -1,8 +1,8 @@
-# Pico W 4-Player Bluetooth-to-XInput Hub para Xbox 360 & PC (v1.0.1)
+# Pico W 4-Player Bluetooth-to-XInput Hub para Xbox 360 & PC (v1.0.2)
 
 Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que emula **4 mandos de Xbox 360 (XInput) independientes** de forma simultánea y traduce hasta **4 mandos Bluetooth** (Xbox, PlayStation, Nintendo y genéricos) hacia **Xbox 360** (RGH / JTAG / **ABadAvatar 17559** / Devkit 17489) y **Windows PC**.
 
-> **Estado actual:** Versión **v1.0.1** (corrige la regresión de emparejamiento Bluetooth introducida en v1.0, manteniendo baja latencia en PS3/PS4/Nintendo/Xbox, persistencia en Flash, coexistencia con mandos cableados y arranque seguro con Pico W conectada en `ABadAvatar`).
+> **Estado actual:** Versión **v1.0.2** (corrige conflictos de mapeo USB/XAM en Xbox 360 que dejaban únicamente el botón Home operativo, añade limpieza de caché L1 en trampolines PowerPC y restaura `bInterval = 4 ms` estándar Xbox 360 junto con todas las mejoras de baja latencia y arranque seguro `ABadAvatar`).
 
 ---
 
@@ -24,14 +24,14 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que 
 | :--- | :--- |
 | `firmware-pico-w/` | Código fuente en C para RP2040 (`Pico SDK` + `Bluepad32` + `TinyUSB` 4-XInput compuesto) y parches BTstack (`patches/`). |
 | `xbox360-plugin/` | Código fuente en C++ PowerPC del plugin `.xex` para Xbox 360 (`XDK 21256.3` + `Detours` + `xkelib`). |
-| `releases/v1.0.1/` | Plugin `.xex` compilado (`Pico4XInputPlugin.xex`); ambos binarios (`.uf2` y `.xex`) están en **GitHub Releases `v1.0.1`**. |
+| `releases/v1.0.2/` | Plugin `.xex` compilado (`Pico4XInputPlugin.xex`); ambos binarios (`.uf2` y `.xex`) están en **GitHub Releases `v1.0.2`**. |
 
 ---
 
-## Características (v1.0.1)
+## Características (v1.0.2)
 
 ### 1. Firmware Raspberry Pi Pico W (`firmware-pico-w/`)
-- **Dispositivo USB Compuesto 4× XInput (TinyUSB, polling `1 ms` / `1000 Hz`):**
+- **Dispositivo USB Compuesto 4× XInput (TinyUSB, `bInterval = 4 ms` / envío inmediato ante cambios):**
   - VID/PID estándar (`0x045E` / `0x028E`, `bcdDevice = 0x0490`) con **4 interfaces independientes**:
     - `bInterfaceClass = 0xFF`, `bInterfaceSubClass = 0x5D`, `bInterfaceProtocol = 0x01`
     - Descriptor específico XInput de **17 bytes (`0x21`)** por interfaz.
@@ -47,7 +47,7 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que 
   - **Genéricos:** 8BitDo, Android HID, Stadia y gamepads Bluetooth genéricos.
 - **Baja Latencia Multi-Protocolo & Persistencia:**
   - Política de enlace BR/EDR Master único sin *Sniff Mode* y pausa automática de *Inquiry/BLE Scan* durante juego a los `10 s` de conectar un mando (manteniendo *Page Scan* activo para reconexiones y parámetros nativos de emparejamiento Bluetooth Classic/BLE de Bluepad32).
-  - Reconexión USB acotada en la propia Pico W (`máx. 8 intentos` en los primeros `~45 s` si el host enumeró sin polling XInput) compatible con `ABadAvatar` pre-conectado sin desmontar `Usb:`.
+  - Reconexión USB acotada en la propia Pico W (`máx. 12 intentos` en los primeros `~63 s` si el host enumeró sin polling XInput) compatible con `ABadAvatar` pre-conectado sin desmontar `Usb:`.
   - Reenvío de vibración (*rumble*) con control de tasa y LEDs de jugador / barra RGB (Verde P1, Rojo P2, Azul P3, Ámbar P4).
   - Almacenamiento en memoria Flash (`btstack_tlv_flash_bank`) para reconexión automática.
   - LED integrado de la Pico W: parpadea en modo búsqueda y queda fijo encendido cuando hay mandos conectados.
@@ -56,17 +56,17 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que 
 - **Bypass de Seguridad USB (`UsbdSecPatch`):** Parche en memoria para `UsbdIsDeviceAuthenticated` y `WgcAddDevice` en Kernel `17559` (Retail / `ABadAvatar` / `RGH`) y `17489` (Devkit).
 - **Hooks USB y XAM (`Detours` PowerPC):**
   - Intercepta `UsbdOpenEndpoint`, `UsbdQueueAsyncTransfer` y `UsbdRemoveDeviceComplete` filtrando exclusivamente `bcdDevice = 0x0490` para convivir con mandos de Xbox 360 cableados sin interferir con `Usb:`.
-  - Aplica Detours en `XamInputGetState`, `XamInputGetCapabilitiesEx` y `XamInputSetState` para mapear dinámicamente los reportes hacia los puertos libres de jugador (`0..3`) sin pisar mandos nativos.
+  - Aplica Detours con sincronización explícita de caché I/D (`KeSweepIcacheRange`) en `XamInputGetState`, `XamInputGetCapabilitiesEx` y `XamInputSetState` para mapear determinísticamente los puertos de jugador (`0..3`) y consultas `XUSER_INDEX_ANY` sin pisar mandos nativos.
 
 ---
 
-## Instalación Rápida (Binarios `v1.0.1`)
+## Instalación Rápida (Binarios `v1.0.2`)
 
 1. **Flashear la Raspberry Pi Pico W:**
    - Conecta la Pico W a tu PC manteniendo presionado el botón **BOOTSEL**.
-   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v1.0.1`)** (o compílalo con `build_firmware.ps1`) y cópialo a la unidad `RPI-RP2`.
+   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v1.0.2`)** (o compílalo con `build_firmware.ps1`) y cópialo a la unidad `RPI-RP2`.
 2. **Instalar el Plugin en Xbox 360 (RGH / ABadAvatar / DashLaunch):**
-   - Copia `releases/v1.0.1/Pico4XInputPlugin.xex` (o descárgalo de **GitHub Releases**) a tu USB o disco duro (`Usb:\` o `Hdd:\`).
+   - Copia `releases/v1.0.2/Pico4XInputPlugin.xex` (o descárgalo de **GitHub Releases**) a tu USB o disco duro (`Usb:\` o `Hdd:\`).
    - Agrégalo a tu `launch.ini`:
      ```ini
      [Plugins]

@@ -319,7 +319,7 @@ static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
     Sleep(4500);
 
     // Confirmar visualmente en pantalla que el plugin y los parches están activos
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.0 activo", NULL);
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.0.2 activo", NULL);
     Sleep(2200);
 
     while (true) {
@@ -371,6 +371,8 @@ static const wchar_t* GetControllerKindName(uint8_t kind) {
     }
 }
 
+static DWORD ResolveUserForPicoSlot(uint8_t slotIdx);
+
 static void SnoopPico20ByteReport(uint8_t slotIdx, const uint8_t* rawBuf) {
     if (!rawBuf || slotIdx >= PICO_XINPUT_NUM_INTERFACES) {
         return;
@@ -415,8 +417,7 @@ static void SnoopPico20ByteReport(uint8_t slotIdx, const uint8_t* rawBuf) {
         DWORD now = GetTickCount();
         if (now - s_lastGuideTick[slotIdx] >= 1000) {
             s_lastGuideTick[slotIdx] = now;
-            DWORD guideUser = (slot.mappedUser < PICO_XINPUT_NUM_INTERFACES) ? slot.mappedUser : slotIdx;
-            XamInputSendXenonButtonPress(guideUser);
+            XamInputSendXenonButtonPress(ResolveUserForPicoSlot(slotIdx));
         }
     }
 
@@ -467,38 +468,23 @@ static const usbd_trb_callback_t kSlotTrbCallbacks[PICO_XINPUT_NUM_INTERFACES] =
 //-----------------------------------------------------------------------------
 // Hooks de USBD: Detección exclusiva de Pico W (bcdDevice 0x0490) y coexistencia con mandos cableados 360
 //-----------------------------------------------------------------------------
-static int ResolvePicoSlotForUser(DWORD actualUser) {
-    if (actualUser >= PICO_XINPUT_NUM_INTERFACES) {
-        return -1;
-    }
-
-    // Si este puerto pertenece a un mando Xbox 360 cableado real, nunca interferir
-    if ((g_WiredUserMask & (1u << actualUser)) != 0) {
-        return -1;
-    }
-
-    bool anyMapped = false;
-    for (int i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
-        if (g_PicoSlots[i].interfaceActive && g_PicoSlots[i].mappedUser < PICO_XINPUT_NUM_INTERFACES) {
-            anyMapped = true;
-            if (g_PicoSlots[i].mappedUser == actualUser) {
-                return i;
-            }
-        }
-    }
-
-    if (anyMapped) {
-        return -1;
-    }
-
-    // Fallback si Wgc aún no envió TRB con controllerIndex < 4: saltar slots ocupados por mandos cableados
+static int CountActiveWiredControllers(void) {
     int wiredCount = 0;
     for (int i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
         if (g_WiredSlots[i].active) {
             wiredCount++;
         }
     }
+    return wiredCount;
+}
 
+static int ResolvePicoSlotForUser(DWORD actualUser) {
+    if (actualUser >= PICO_XINPUT_NUM_INTERFACES) {
+        return -1;
+    }
+
+    // Reservar los primeros índices para mandos Xbox 360 cableados reales conectados
+    int wiredCount = CountActiveWiredControllers();
     if ((int)actualUser < wiredCount) {
         return -1;
     }
@@ -514,6 +500,43 @@ static int ResolvePicoSlotForUser(DWORD actualUser) {
         }
     }
     return -1;
+}
+
+static int ResolveConnectedPicoSlot(DWORD dwUserIndex, DWORD dwFlags) {
+    DWORD actualUser = dwUserIndex & 0xFF;
+    bool anyUser = (actualUser == 0xFF || actualUser == 0xFD || (dwFlags & 0x40000000u) != 0);
+    if (anyUser) {
+        for (DWORD u = 0; u < PICO_XINPUT_NUM_INTERFACES; u++) {
+            int slotIdx = ResolvePicoSlotForUser(u);
+            if (slotIdx >= 0 && g_PicoSlots[slotIdx].btConnected) {
+                return slotIdx;
+            }
+        }
+        return -1;
+    }
+
+    int slotIdx = ResolvePicoSlotForUser(actualUser);
+    if (slotIdx >= 0 && g_PicoSlots[slotIdx].btConnected) {
+        return slotIdx;
+    }
+    return -1;
+}
+
+static DWORD ResolveUserForPicoSlot(uint8_t slotIdx) {
+    if (slotIdx >= PICO_XINPUT_NUM_INTERFACES) {
+        return 0;
+    }
+    int activeRank = 0;
+    for (uint8_t i = 0; i < slotIdx; i++) {
+        if (g_PicoSlots[i].interfaceActive) {
+            activeRank++;
+        }
+    }
+    int user = CountActiveWiredControllers() + activeRank;
+    if (user < 0 || user >= PICO_XINPUT_NUM_INTERFACES) {
+        return slotIdx;
+    }
+    return (DWORD)user;
 }
 
 static NTSTATUS UsbdOpenEndpointHook(
@@ -593,38 +616,11 @@ static NTSTATUS UsbdOpenEndpointHook(
 static int UsbdQueueAsyncTransferHook(deviceHandle* handle, void* trbVoid) {
     UsbTrb* trb = (UsbTrb*)trbVoid;
     if (trb && trb->endpoint != 0) {
-        // Observar en qué índice Xbox (0..3) colocó Wgc a cualquier mando Xbox 360 cableado
-        for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
-            if (g_WiredSlots[i].active &&
-                g_WiredSlots[i].devHandle == handle &&
-                g_WiredSlots[i].epInHandle == trb->endpoint) {
-                if (trb->controllerIndex < PICO_XINPUT_NUM_INTERFACES) {
-                    g_WiredSlots[i].mappedUser = trb->controllerIndex;
-                    g_WiredUserMask |= (uint8_t)(1u << trb->controllerIndex);
-                }
-                break;
-            }
-        }
-
-        // Capturar TRBs de nuestra Pico W y resolver su índice real asignado por Wgc
+        // Capturar TRBs de nuestra Pico W sin usar trb->controllerIndex (es ID de bus OHCI, no jugador Xbox)
         for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
             if (g_PicoSlots[i].interfaceActive &&
                 g_PicoSlots[i].devHandle == handle &&
                 g_PicoSlots[i].epInHandle == trb->endpoint) {
-                if (trb->controllerIndex < PICO_XINPUT_NUM_INTERFACES &&
-                    (g_WiredUserMask & (1u << trb->controllerIndex)) == 0) {
-                    bool conflict = false;
-                    for (uint8_t j = 0; j < PICO_XINPUT_NUM_INTERFACES; j++) {
-                        if (j != i && g_PicoSlots[j].interfaceActive && g_PicoSlots[j].mappedUser == trb->controllerIndex) {
-                            conflict = true;
-                            break;
-                        }
-                    }
-                    if (!conflict) {
-                        g_PicoSlots[i].mappedUser = trb->controllerIndex;
-                    }
-                }
-
                 if (trb->callback != 0 && trb->callback != (DWORD)kSlotTrbCallbacks[i]) {
                     g_PicoSlots[i].origTrbCallback = (usbd_trb_callback_t)trb->callback;
                     trb->callback = (DWORD)kSlotTrbCallbacks[i];
@@ -681,13 +677,8 @@ static DWORD XamInputGetStateHook(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STAT
         dwUserIndex, dwFlags, pState
     );
 
-    DWORD actualUser = dwUserIndex & 0xFF;
-    if (actualUser == 0xFF) {
-        actualUser = 0;
-    }
-
-    int slotIdx = ResolvePicoSlotForUser(actualUser);
-    if (slotIdx >= 0 && g_PicoSlots[slotIdx].btConnected) {
+    int slotIdx = ResolveConnectedPicoSlot(dwUserIndex, dwFlags);
+    if (slotIdx >= 0) {
         if (!pState) {
             return ERROR_BAD_ARGUMENTS;
         }
@@ -709,13 +700,8 @@ static DWORD XamInputGetCapabilitiesExHook(
         unk, dwUserIndex, dwFlags, pCapabilities
     );
 
-    DWORD actualUser = dwUserIndex & 0xFF;
-    if (actualUser == 0xFF) {
-        actualUser = 0;
-    }
-
-    int slotIdx = ResolvePicoSlotForUser(actualUser);
-    if (slotIdx >= 0 && g_PicoSlots[slotIdx].btConnected) {
+    int slotIdx = ResolveConnectedPicoSlot(dwUserIndex, dwFlags);
+    if (slotIdx >= 0) {
         if (!pCapabilities) {
             return ERROR_BAD_ARGUMENTS;
         }
@@ -753,15 +739,8 @@ static DWORD XamInputSetStateHook(
         dwUserIndex, dwFlags, pInputState, bAmplitude, bFrequency, bOffset
     );
 
-    DWORD actualUser = dwUserIndex & 0xFF;
-    if (actualUser == 0xFF) {
-        actualUser = 0;
-    }
-
-    int slotIdx = ResolvePicoSlotForUser(actualUser);
     if (origStatus == ERROR_DEVICE_NOT_CONNECTED &&
-        slotIdx >= 0 &&
-        g_PicoSlots[slotIdx].btConnected) {
+        ResolveConnectedPicoSlot(dwUserIndex, dwFlags) >= 0) {
         return ERROR_SUCCESS;
     }
 

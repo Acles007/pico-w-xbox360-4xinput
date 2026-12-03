@@ -9,6 +9,8 @@
 #include <xtl.h>
 #include <stdint.h>
 
+extern "C" VOID NTAPI KeSweepIcacheRange(PVOID Address, DWORD cbBytes);
+
 #define MASK_N_BITS(N) ( ( 1 << ( N ) ) - 1 )
 
 #define POWERPC_HI(X) ( ( X >> 16 ) & 0xFFFF )
@@ -312,10 +314,14 @@ public:
 
 		Detour::TrampolineSize += Detour::WriteFarBranch(&Detour::TrampolineBuffer[Detour::TrampolineSize], AfterBranchAddress, false, true);
 
+		const SIZE_T TotalTrampolineBytes = (SIZE_T)(&Detour::TrampolineBuffer[Detour::TrampolineSize] - this->TrampolineAddress);
+		KeSweepIcacheRange(this->TrampolineAddress, (DWORD)TotalTrampolineBytes);
+
 		//
 		// Finally write the branch to the function that we are hooking.
 		//
 		Detour::WriteFarBranch(this->HookSource, this->HookTarget, false, false);
+		KeSweepIcacheRange(this->HookSource, (DWORD)HookSize);
 
 		return true;
 	}

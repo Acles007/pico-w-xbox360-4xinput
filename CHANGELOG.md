@@ -2,6 +2,22 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.0.2] - 2026-12-03
+
+### Corregido (Conflictos en Xbox 360: Solo funcionaba el botón Home)
+- **Eliminada lectura errónea de `trb->controllerIndex` en `UsbdQueueAsyncTransferHook` y `ResolvePicoSlotForUser` (`UsbdSecPatchPlugin.cpp`):**
+  - En USBD de Xbox 360, `trb->controllerIndex` lo rellena `UsbdQueueAsyncTransfer` después de ejecutarse e identifica el controlador de bus USB (OHCI `0/1`), no el puerto de jugador Xbox (`0..3`).
+  - Al llegar `0` antes de la llamada para las 4 interfaces (`0x81..0x84`), la primera interfaz que encolaba un TRB acaparaba `mappedUser = 0` (`anyMapped = true`), bloqueando el resto de slots en `XamInputGetStateHook`, `XamInputGetCapabilitiesExHook` y `XamInputSetStateHook` mientras el atajo directo `XamInputSendXenonButtonPress` del botón Home/PS seguía funcionando.
+  - Nuevo mapeo determinístico con `ResolveConnectedPicoSlot()` y `ResolveUserForPicoSlot()` que respeta mandos Xbox 360 cableados reales (`bcdDevice != 0x0490`) y atiende consultas `XUSER_INDEX_ANY` (`0xFF`), `XUSER_INDEX_FOCUS` (`0xFD`) y `XINPUT_FLAG_ANYUSER` (`0x40000000`).
+- **Limpieza de caché de instrucciones PowerPC en trampolines (`Detours.h`):**
+  - `Detour::Install()` ahora ejecuta `KeSweepIcacheRange` sobre `TrampolineAddress` además de `HookSource`, evitando desincronización de caché L1 I/D en Xbox 360 al ejecutar los hooks `XamInput` y `Usbd`.
+- **Estabilidad USB en OHCI Xbox 360 (`usb_descriptors.c`, `main.c`):**
+  - Restaurado `bInterval = 4` (`4 ms` / `250 Hz` estándar de mando Xbox 360) en los 4 endpoints Interrupt IN (`0x81..0x84`) para evitar saturación/conflictos en el bus OHCI de Xbox 360 junto a `Usb:` (`ABadAvatar`) y mandos cableados, manteniendo envío inmediato al cambiar datos Bluetooth (`g_report_dirty[]`) y keepalive cada `8 ms`.
+  - Ampliado a `12` reintentos acotados (`8 s..63 s`) el reenlace suave USB en arranque `ABadAvatar`.
+- **Binarios (`v1.0.2`):**
+  - `Pico4XInputPlugin.xex` (`Pico4XInputPlugin v1.0.2 activo`)
+  - `pico_bluepad32_4xinput.uf2` (en GitHub Releases `v1.0.2`)
+
 ## [v1.0.1] - 2026-12-02
 
 ### Corregido (Regresión Crítica de Vinculación / Emparejamiento Bluetooth)

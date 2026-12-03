@@ -68,16 +68,16 @@ static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
 
     uint32_t const now_ms = to_ms_since_boot(get_absolute_time());
 
-    // Keepalive poco frecuente (16 ms) cuando no hubo cambios, para dejar EP IN libre ante eventos BT
-    if (now_ms - g_last_xinput_send_ms >= 16) {
+    // Keepalive cada 8 ms cuando no hubo cambios (prioriza envíos inmediatos sin saturar EP IN)
+    if (now_ms - g_last_xinput_send_ms >= 8) {
         g_last_xinput_send_ms = now_ms;
         send_ready_xinput_reports();
     }
 
-    // Recuperación USB acotada (máx. 8 reintentos en los primeros ~45 s) si estaba enchufada en Retail antes de ABadAvatar
+    // Recuperación USB acotada (máx. 12 reintentos en ~63 s) si estaba enchufada en Retail antes de ABadAvatar
     static uint8_t usb_reconnect_attempts = 0;
     if (tud_mounted() && !tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting &&
-        usb_reconnect_attempts < 8u) {
+        usb_reconnect_attempts < 12u) {
         if (now_ms >= 8000u && (now_ms - g_last_usb_reconnect_ms) >= 5000u) {
             g_last_usb_reconnect_ms = now_ms;
             usb_reconnect_attempts++;
