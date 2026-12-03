@@ -49,7 +49,11 @@ bool tud_xinput_n_report(uint8_t instance, const void* report, uint16_t len) {
 }
 
 bool tud_xinput_host_active(void) {
-    return _xinput_host_active;
+    if (!_xinput_host_active) {
+        return false;
+    }
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    return (uint32_t)(now_ms - _xinput_last_xfer_ms) < 2500u;
 }
 
 uint32_t tud_xinput_last_host_activity_ms(void) {

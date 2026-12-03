@@ -243,15 +243,8 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
             bd_addr_t addr;
             hci_event_connection_complete_get_bd_addr(packet, addr);
 
-            enqueue_disable_sniff_policy(handle);
-            gap_sniff_mode_exit(handle);
-
-            // Evitar Scatternet cuando coexisten mandos (Nintendo + PS4/PS3): mantener Pico W como Master
-            if (gap_get_role(handle) == HCI_ROLE_SLAVE) {
-                gap_request_role(addr, HCI_ROLE_MASTER);
-            }
-
-            // Si ya existe clave guardada en Flash, iniciar cifrado de inmediato al reconectar
+            // Solo iniciar cifrado inmediato si ya hay Link Key guardada; no forzar cambios de rol ni sniff
+            // durante la negociación inicial para preservar compatibilidad y cero latencia en Nintendo/Switch
             link_key_t stored_key;
             link_key_type_t stored_type;
             if (gap_get_link_key_for_bd_addr(addr, stored_key, &stored_type) && !gap_authenticated(handle)) {
@@ -266,8 +259,16 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
                 uint8_t mode = hci_event_mode_change_get_mode(packet);
                 if (mode != 0) {
                     hci_con_handle_t handle = hci_event_mode_change_get_handle(packet);
-                    gap_sniff_mode_exit(handle);
-                    enqueue_disable_sniff_policy(handle);
+                    // Solo forzar salida de Sniff en mandos PlayStation (PS3/PS4) para no desestabilizar clones Switch/Nintendo
+                    for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
+                        if (g_slot_devices[i] &&
+                            g_slot_devices[i]->conn.handle == handle &&
+                            classify_bt_controller(g_slot_devices[i]) == PICO_BT_KIND_PLAYSTATION) {
+                            gap_sniff_mode_exit(handle);
+                            enqueue_disable_sniff_policy(handle);
+                            break;
+                        }
+                    }
                 }
             }
             break;
@@ -344,11 +345,8 @@ static void bp32_plat_init(int argc, const char** argv) {
 }
 
 static void bp32_plat_on_init_complete(void) {
-    // Política Bluetooth de baja latencia: sin Sniff Mode y Pico W como Master único
-    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
-    gap_set_allow_role_switch(false);
-    gap_set_page_scan_activity(0x0200, 0x0024);
-
+    // Mantener políticas GAP predeterminadas de Bluepad32 (no bloquear role switch ni Sniff globalmente
+    // para que clones Nintendo Switch / genéricos conserven 0 ms de latencia como en v0.9)
     g_hci_event_callback.callback = &bt_hci_event_handler;
     hci_add_event_handler(&g_hci_event_callback);
 
@@ -397,12 +395,13 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     g_last_rumble_ms[slot]     = 0;
     g_last_led_mask[slot]      = 0xFF;
 
-    if (d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR && d->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
+    // Desactivar Sniff Mode únicamente en mandos PlayStation (PS3/PS4) ya listos;
+    // no tocar Nintendo/Switch ni Xbox/Genéricos para evitar bloqueos o retrasos de 2 s en clones Switch
+    if (kind == PICO_BT_KIND_PLAYSTATION &&
+        d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR &&
+        d->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
         enqueue_disable_sniff_policy(d->conn.handle);
         gap_sniff_mode_exit(d->conn.handle);
-        if (gap_get_role(d->conn.handle) == HCI_ROLE_SLAVE) {
-            gap_request_role(d->conn.btaddr, HCI_ROLE_MASTER);
-        }
     }
 
     // Enviar notificación instantánea de conexión Bluetooth al host Xbox 360 / PC

@@ -2,6 +2,22 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.0.3] - 2026-12-03
+
+### Corregido (Lag de ~2 s en Nintendo/Genéricos + Botones/Joysticks en PS3/PS4 en Xbox 360)
+- **Eliminado el lag de 2 segundos en mandos Nintendo Switch / genéricos (`bluepad32_xinput_bridge.c`, `main.c`):**
+  - Se restauraron las políticas GAP predeterminadas de Bluepad32 (`allow_role_switch` y `link_policy_settings` estándar con `PAGE_SCAN_MODE_INTERLACED` y `hci_set_master_slave_policy(HCI_ROLE_MASTER)` nativo), eliminando `gap_set_allow_role_switch(false)`, `gap_request_role(HCI_ROLE_MASTER)`, `gap_set_page_scan_activity(0x0200, 0x0024)` y `gap_request_security_level()` anticipado en `HCI_EVENT_CONNECTION_COMPLETE`, los cuales provocaban bloqueos/renegociaciones de hasta ~2 s en clones Nintendo Switch.
+  - La desactivación de *Sniff Mode* (`gap_sniff_mode_exit` + `hci_write_link_policy_settings`) se aplica **únicamente** a mandos PlayStation (`PICO_BT_KIND_PLAYSTATION` / PS3 y PS4) ya inicializados, sin alterar el enlace Bluetooth de Nintendo ni genéricos.
+  - Se eliminó `usb_poll_ds_handler` (`DATA_SOURCE_CALLBACK_POLL`) para no ejecutar `tud_task_ext()` en cada ciclo IRQ de CYW43439, manteniendo el timer determinístico de `1 ms` con keepalive XInput estándar de `4 ms` (`250 Hz`, idéntico a `v0.9`) más envío inmediato ante cambios.
+- **Corregido bloqueo de botones y joysticks en Xbox 360 donde solo respondía el botón Home (`UsbdSecPatchPlugin.cpp`):**
+  - Añadido Detour de kernel sobre **`xboxkrnl.exe!XInputdReadState (@486)`** además de **`XamInputGetState (@401)`**, **`XamInputGetCapabilitiesEx (@685)`** y **`XamInputSetState (@402)`** para cubrir Dashboard (`dash.xex`), Guía Xbox (`hud.xex`), Keystrokes y juegos simultáneamente.
+  - Añadido enlace virtual seguro mediante **`XamUserBindDeviceCallback`** (verificado con firma PPC en Retail `17559` desde `NotificationWorkerThread` en `PASSIVE_LEVEL`, fuera de DPC USB) cuando `Wgc` no enlaza un puerto Bluetooth o este fue pre-conectado en `ABadAvatar`, evitando duplicar mandos si `Wgc` o un mando cableado ya ocupan el puerto.
+- **Recuperación automática `ABadAvatar` mejorada (`xinput_device.c`):**
+  - `tud_xinput_host_active()` ahora valida actividad USB reciente (`< 2500 ms`), permitiendo reenlace suave si la consola detuvo el *polling* tras fallar autenticación previa a la carga del plugin.
+- **Binarios (`v1.0.3`):**
+  - `Pico4XInputPlugin.xex` (`Pico4XInputPlugin v1.0.3 activo`)
+  - `pico_bluepad32_4xinput.uf2` (en GitHub Releases `v1.0.3`)
+
 ## [v1.0.2] - 2026-12-03
 
 ### Corregido (Conflictos en Xbox 360: Solo funcionaba el botón Home)

@@ -14,7 +14,6 @@
 
 static btstack_timer_source_t g_usb_poll_timer;
 static btstack_timer_source_t g_usb_reconnect_timer;
-static btstack_data_source_t  g_usb_poll_ds;
 static uint32_t               g_last_xinput_send_ms = 0;
 static uint32_t               g_last_usb_reconnect_ms = 0;
 static bool                   g_usb_reconnecting = false;
@@ -42,24 +41,14 @@ static void usb_reconnect_timer_handler(btstack_timer_source_t* ts) {
 }
 
 //--------------------------------------------------------------------+
-// Callbacks USB de TinyUSB: reenvío instantáneo sin colas atrasadas
+// Callbacks USB de TinyUSB: reenvío inmediato si quedó cambio pendiente
 //--------------------------------------------------------------------+
 void tud_xinput_n_tx_complete_cb(uint8_t instance) {
     bp32_xinput_flush_dirty_slot(instance);
 }
 
 //--------------------------------------------------------------------+
-// Data source de BTstack: atiende TinyUSB en cuanto llega tráfico BT/CYW43
-//--------------------------------------------------------------------+
-static void usb_poll_ds_handler(btstack_data_source_t* ds, btstack_data_source_callback_type_t callback_type) {
-    (void)ds;
-    (void)callback_type;
-    tud_task_ext(0, false);
-    flush_all_dirty_xinput_reports();
-}
-
-//--------------------------------------------------------------------+
-// Timer periódico en Core 0: atiende TinyUSB, cambios pendientes y keepalive suave
+// Timer periódico en Core 0: atiende TinyUSB (1 ms) y polling XInput cada 4 ms
 //--------------------------------------------------------------------+
 static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
     // Procesar eventos pendientes de TinyUSB (enumeración, EP0, EP OUT, TX done)
@@ -68,8 +57,8 @@ static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
 
     uint32_t const now_ms = to_ms_since_boot(get_absolute_time());
 
-    // Keepalive cada 8 ms cuando no hubo cambios (prioriza envíos inmediatos sin saturar EP IN)
-    if (now_ms - g_last_xinput_send_ms >= 8) {
+    // Mantener refresco USB estándar Xbox 360 cada 4 ms (250 Hz, bInterval=4)
+    if (now_ms - g_last_xinput_send_ms >= 4) {
         g_last_xinput_send_ms = now_ms;
         send_ready_xinput_reports();
     }
@@ -130,11 +119,7 @@ int main(void) {
     // Inicializar Bluepad32 (Xbox, PlayStation, Nintendo y Genéricos)
     uni_init(0, NULL);
 
-    // Registrar data source + timer USB dentro del run loop de BTstack (todo en Core 0)
-    btstack_run_loop_set_data_source_handler(&g_usb_poll_ds, usb_poll_ds_handler);
-    btstack_run_loop_enable_data_source_callbacks(&g_usb_poll_ds, DATA_SOURCE_CALLBACK_POLL);
-    btstack_run_loop_add_data_source(&g_usb_poll_ds);
-
+    // Iniciar timer de servicio USB dentro del run loop de BTstack (todo en Core 0)
     btstack_run_loop_set_timer_handler(&g_usb_poll_timer, usb_poll_timer_handler);
     btstack_run_loop_set_timer(&g_usb_poll_timer, 1);
     btstack_run_loop_add_timer(&g_usb_poll_timer);
