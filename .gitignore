@@ -1,0 +1,18 @@
+# Build artifacts & downloaded SDKs / toolchains
+build/
+**/build/
+firmware-pico-w/pico-sdk/
+firmware-pico-w/bluepad32/
+firmware-pico-w/tools/
+xbox360-plugin/XDK_extracted/
+xbox360-plugin/*.exe
+xbox360-plugin/*.lib
+xbox360-plugin/*.exp
+xbox360-plugin/*.pdb
+xbox360-plugin/*.obj
+!xbox360-plugin/xkelib/*.lib
+!xbox360-plugin/xkelib/*.exp
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,27 @@
+{
+    "configurations": [
+        {
+            "name": "Xbox 360 SDK (PowerPC XDK 21256.3)",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "${workspaceFolder}/xkelib",
+                "${workspaceFolder}/xkelib/kernel",
+                "${workspaceFolder}/xkelib/xam",
+                "${env:XEDK}/include/xbox"
+            ],
+            "defines": [
+                "_XBOX",
+                "NDEBUG",
+                "_M_PPCBE"
+            ],
+            "forcedInclude": [
+                "${env:XEDK}/include/xbox/xbox_intellisense_platform.h"
+            ],
+            "compilerPath": "${env:XEDK}/bin/win32/cl.exe",
+            "cStandard": "c11",
+            "cppStandard": "c++11",
+            "intelliSenseMode": "msvc-x86"
+        }
+    ],
+    "version": 4
+}
