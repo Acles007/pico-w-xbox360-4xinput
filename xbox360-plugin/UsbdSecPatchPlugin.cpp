@@ -232,8 +232,6 @@ static volatile bool     g_NotifiedDeviceConnected     = false;
 static volatile bool     g_NotifiedAllFourInterfaces   = false;
 static volatile bool     g_PrevBtConnected[PICO_XINPUT_NUM_INTERFACES] = {};
 
-static void TriggerUsbdReenumerationIfNeeded(void);
-
 static void EnqueueHudNotification(const wchar_t* msg) {
     if (!msg) return;
     LONG w = g_NotifyWriteIdx;
@@ -254,8 +252,6 @@ typedef usb_device_descriptor* (*usb_device_descriptor_func_t)(deviceHandle* han
 typedef NTSTATUS               (*usb_open_endpoint_func_t)(deviceHandle* handle, int transfertype, int endpointAddress, int maxPacketLength, int interval, DWORD* pEndpoint);
 typedef int                    (*usb_queue_async_transfer_func_t)(deviceHandle* handle, void* trb);
 typedef NTSTATUS               (*usb_remove_device_complete_func_t)(deviceHandle* handle);
-typedef int                    (*usbd_powerdown_notification_func_t)();
-typedef void                   (*mm_free_physical_memory_func_t)(DWORD type, DWORD address);
 typedef BYTE                   (*ke_get_current_process_type_func_t)();
 typedef void                   (*ke_set_current_process_type_func_t)(DWORD processType);
 typedef DWORD                  (*xam_input_send_xenon_button_press_func_t)(DWORD dwUserIndex);
@@ -264,9 +260,6 @@ static usb_device_descriptor_func_t             UsbdGetDeviceDescriptor       = 
 static usb_open_endpoint_func_t                 UsbdOpenEndpointOrigPtr       = nullptr;
 static usb_queue_async_transfer_func_t          UsbdQueueAsyncTransferOrigPtr = nullptr;
 static usb_remove_device_complete_func_t        UsbdRemoveDeviceCompletePtr   = nullptr;
-static usbd_powerdown_notification_func_t       UsbdPowerDownNotification     = nullptr;
-static usbd_powerdown_notification_func_t       UsbdDriverEntry               = nullptr;
-static mm_free_physical_memory_func_t           MmFreePhysicalMemory          = nullptr;
 static ke_get_current_process_type_func_t       KeGetCurrentProcessTypePtr    = nullptr;
 static ke_set_current_process_type_func_t       KeSetCurrentProcessTypePtr    = nullptr;
 static xam_input_send_xenon_button_press_func_t XamInputSendXenonButtonPress  = nullptr;
@@ -276,8 +269,7 @@ static void* XamInputGetCapabilitiesExPtr = nullptr;
 static void* XamInputSetStatePtr          = nullptr;
 static void* NotificationPatchPtr         = nullptr;
 
-static bool  g_IsDevkit        = false;
-static DWORD g_UsbPhysicalPage = 0;
+static bool  g_IsDevkit = false;
 
 // Instancias de Detours PowerPC
 static Detour UsbdOpenEndpointDetour;
@@ -319,26 +311,15 @@ extern "C" void XNotifyQueueUI_SafeCall(
     XNotifyQueueUI(dwType, dwUserIndex, (ULONGLONG)dwPriority, (LPWSTR)pwszStringParam, (PVOID)(uintptr_t)qwParam);
 }
 
-// Hilo de sistema dedicado para re-enumeración segura tras ABadAvatar y popups HUD
+// Hilo de sistema dedicado para popups HUD sin tocar el bus USB de almacenamiento (ABadAvatar Usb)
 static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
     (void)lpParam;
 
-    // 1. Esperar 2.5 s fuera del loader lock de DllMain para que ABadAvatar / XeUnshackle
-    // termine de leer todos los plugins desde USB y XAM estabilice el controlador USBD.
-    Sleep(2500);
-
-    // 2. Si la Pico W ya estaba enchufada antes de que ABadAvatar cargara el plugin,
-    // sus endpoints aún no habrán pasado por nuestro UsbdOpenEndpointHook: re-enumerar USB en frío una sola vez.
-    if (g_ActiveInterfacesBitmask == 0) {
-        TriggerUsbdReenumerationIfNeeded();
-        Sleep(1500);
-    }
-
-    // 3. Esperar a que el Dashboard / HUD de Xbox 360 esté listo para mostrar notificaciones
-    Sleep(2000);
+    // Esperar a que ABadAvatar / Dashboard / HUD terminen de cargar sin reiniciar Usbd ni desmontar Usb:
+    Sleep(4500);
 
     // Confirmar visualmente en pantalla que el plugin y los parches están activos
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin activo", NULL);
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.0 activo", NULL);
     Sleep(2200);
 
     while (true) {
@@ -848,7 +829,6 @@ static bool InitKernelAndXamHooks(void) {
     // Exportaciones de xboxkrnl.exe
     XexGetProcedureAddress(hKernel, 102, &KeGetCurrentProcessTypePtr);
     XexGetProcedureAddress(hKernel, 154, &KeSetCurrentProcessTypePtr);
-    XexGetProcedureAddress(hKernel, 189, &MmFreePhysicalMemory);
     XexGetProcedureAddress(hKernel, 747, &UsbdOpenEndpointOrigPtr);
     XexGetProcedureAddress(hKernel, 748, &UsbdQueueAsyncTransferOrigPtr);
     XexGetProcedureAddress(hKernel, 751, &UsbdRemoveDeviceCompletePtr);
@@ -914,59 +894,16 @@ static bool InitKernelAndXamHooks(void) {
         FlushCodeCachePPC(XamInputSetStatePtr, 32);
     }
 
-    // Preparar parches para reinicio seguro del stack USB desde el hilo de fondo (sin bloquear ABadAvatar en DllMain)
-    if (XboxKrnlVersion->Build == 17559 || XboxKrnlVersion->Build == 17489) {
-        if (g_IsDevkit) {
-            UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x8010E140;
-            UsbdDriverEntry           = (usbd_powerdown_notification_func_t)0x8010DE48;
-            *(DWORD*)0x80116298 = 0x48000018;
-            *(DWORD*)0x801132A4 = 0x48000018;
-            *(DWORD*)0x8010E04C = 0x60000000;
-            *(DWORD*)0x8010E05C = 0x60000000;
-            FlushCodeCachePPC((void*)0x80116298, 8);
-            FlushCodeCachePPC((void*)0x801132A4, 8);
-            FlushCodeCachePPC((void*)0x8010E04C, 32);
-            g_UsbPhysicalPage = 0x8020A9B8;
-        } else {
-            UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x800D8FC8;
-            UsbdDriverEntry           = (usbd_powerdown_notification_func_t)0x800D8D08;
-            *(DWORD*)0x800E05E4 = 0x48000018;
-            *(DWORD*)0x800DD8E0 = 0x48000018;
-            *(DWORD*)0x800D8F00 = 0x60000000;
-            *(DWORD*)0x800D8EF0 = 0x60000000;
-            FlushCodeCachePPC((void*)0x800E05E4, 8);
-            FlushCodeCachePPC((void*)0x800DD8E0, 8);
-            FlushCodeCachePPC((void*)0x800D8EF0, 32);
-            g_UsbPhysicalPage = 0x801A8098;
-        }
+    // Inicializar estado de slots antes de iniciar el hilo HUD (sin reiniciar UsbdPowerDownNotification para no congelar ABadAvatar)
+    for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
+        g_PicoSlots[i].mappedUser  = 0xFF;
+        g_WiredSlots[i].mappedUser = 0xFF;
     }
 
-    // Iniciar el hilo de sistema que ejecuta re-enumeración segura tras ABadAvatar y notificaciones HUD
+    // Iniciar el hilo de sistema encargado únicamente de las notificaciones HUD
     StartNotificationWorkerThread();
 
     return true;
-}
-
-static void TriggerUsbdReenumerationIfNeeded(void) {
-    if (!UsbdPowerDownNotification || !MmFreePhysicalMemory || !UsbdDriverEntry || !g_UsbPhysicalPage) {
-        return;
-    }
-
-    memset((void*)g_PicoSlots, 0, sizeof(g_PicoSlots));
-    memset((void*)g_WiredSlots, 0, sizeof(g_WiredSlots));
-    g_WiredUserMask             = 0;
-    g_ActiveInterfacesBitmask   = 0;
-    g_NotifiedDeviceConnected   = false;
-    g_NotifiedAllFourInterfaces = false;
-    for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
-        g_PicoSlots[i].mappedUser = 0xFF;
-        g_WiredSlots[i].mappedUser = 0xFF;
-        g_PrevBtConnected[i] = false;
-    }
-
-    UsbdPowerDownNotification();
-    MmFreePhysicalMemory(0, *(DWORD*)g_UsbPhysicalPage);
-    UsbdDriverEntry();
 }
 
 //-----------------------------------------------------------------------------

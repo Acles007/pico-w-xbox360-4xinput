@@ -51,10 +51,13 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(xinput_report_t) == 20, "xinput_report_t debe medir exactamente 20 bytes");
 
 // API Pública del Driver Custom Multi-Interfaz (Player 1 a Player 4: index 0 a 3)
-bool tud_xinput_n_ready(uint8_t instance);
-bool tud_xinput_n_report(uint8_t instance, const void* report, uint16_t len);
+bool     tud_xinput_n_ready(uint8_t instance);
+bool     tud_xinput_n_report(uint8_t instance, const void* report, uint16_t len);
+bool     tud_xinput_host_active(void);
+uint32_t tud_xinput_last_host_activity_ms(void);
 
-// Callback opcional cuando el host envía paquetes OUT (rumble o LEDs de jugador)
+// Callbacks opcionales cuando el host lee IN o envía paquetes OUT (rumble / LEDs)
+void tud_xinput_n_tx_complete_cb(uint8_t instance);
 void tud_xinput_n_receive_cb(uint8_t instance, const uint8_t* buffer, uint16_t len);
 
 // Exportación del driver de clase custom para usbd_app_driver_get_cb

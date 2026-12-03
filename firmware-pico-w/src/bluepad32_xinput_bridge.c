@@ -23,6 +23,11 @@ static btstack_timer_source_t g_led_blink_timer;
 static bool                   g_led_toggle = false;
 
 static btstack_timer_source_t g_ready_feedback_timers[CFG_TUD_XINPUT];
+static volatile bool          g_report_dirty[CFG_TUD_XINPUT];
+static btstack_timer_source_t g_scan_window_timer;
+static bool                   g_scan_window_active = true;
+static uint32_t               g_combo_hold_start_ms[CFG_TUD_XINPUT];
+static bool                   g_combo_pairing_latched[CFG_TUD_XINPUT];
 static uint8_t                g_last_rumble_strong[CFG_TUD_XINPUT];
 static uint8_t                g_last_rumble_weak[CFG_TUD_XINPUT];
 static uint32_t               g_last_rumble_ms[CFG_TUD_XINPUT];
@@ -240,8 +245,10 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
 
             enqueue_disable_sniff_policy(handle);
             gap_sniff_mode_exit(handle);
+            // Solicitar baja latencia de polling baseband (4 ms) para PS3 / PS4 / HID Classic
+            gap_qos_set(handle, HCI_SERVICE_TYPE_BEST_EFFORT, 0, 0, 4000, 4000);
 
-            // Evitar Scatternet cuando coexisten mandos (Nintendo + PS4): mantener Pico W como Master
+            // Evitar Scatternet cuando coexisten mandos (Nintendo + PS4/PS3): mantener Pico W como Master
             if (gap_get_role(handle) == HCI_ROLE_SLAVE) {
                 gap_request_role(addr, HCI_ROLE_MASTER);
             }
@@ -303,6 +310,33 @@ static void ready_feedback_timer_handler(btstack_timer_source_t* ts) {
     }
 }
 
+static void scan_window_timer_handler(btstack_timer_source_t* ts) {
+    ARG_UNUSED(ts);
+    // Detener Inquiry/BLE scan mientras hay mandos jugando: libera 100% del radio CYW43439
+    // (Page Scan sigue activo para reconectar mandos ya guardados como PS3/PS4/Switch/Wii).
+    if (g_connected_count > 0 && g_scan_window_active) {
+        g_scan_window_active = false;
+        uni_bt_stop_scanning_safe();
+    }
+}
+
+static void schedule_scan_auto_stop(uint32_t timeout_ms) {
+    btstack_run_loop_remove_timer(&g_scan_window_timer);
+    btstack_run_loop_set_timer_handler(&g_scan_window_timer, scan_window_timer_handler);
+    btstack_run_loop_set_timer(&g_scan_window_timer, timeout_ms);
+    btstack_run_loop_add_timer(&g_scan_window_timer);
+}
+
+static void open_pairing_scan_window(uint32_t duration_ms) {
+    g_scan_window_active = true;
+    uni_bt_start_scanning_and_autoconnect_safe();
+    if (duration_ms > 0) {
+        schedule_scan_auto_stop(duration_ms);
+    } else {
+        btstack_run_loop_remove_timer(&g_scan_window_timer);
+    }
+}
+
 static void bp32_plat_init(int argc, const char** argv) {
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
@@ -312,15 +346,21 @@ static void bp32_plat_init(int argc, const char** argv) {
 }
 
 static void bp32_plat_on_init_complete(void) {
-    // Política Bluetooth de baja latencia: sin Sniff Mode y Pico W como Master único
+    // Política Bluetooth de baja latencia: sin Sniff Mode, flush rápido (20 ms) y Pico W como Master único
     gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
     gap_set_allow_role_switch(false);
+    gap_enable_link_watchdog(20);
     gap_set_page_scan_activity(0x0200, 0x0024);
+
+    // Reducir ciclo de escaneo BLE (25% vs 100% por defecto) y ajustar intervalo BLE a 7.5-11.25 ms
+    gap_set_scan_parameters(0, 96, 24);
+    gap_set_connection_parameters(96, 24, 6, 9, 0, 300, 0, 0);
 
     g_hci_event_callback.callback = &bt_hci_event_handler;
     hci_add_event_handler(&g_hci_event_callback);
 
-    // Listar claves guardadas en Flash y arrancar escaneo + autoconexión
+    // Listar claves guardadas en Flash y arrancar escaneo inicial
+    g_scan_window_active = true;
     uni_bt_list_keys_unsafe();
     uni_bt_start_scanning_and_autoconnect_unsafe();
 
@@ -367,27 +407,30 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     if (d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR && d->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
         enqueue_disable_sniff_policy(d->conn.handle);
         gap_sniff_mode_exit(d->conn.handle);
+        gap_qos_set(d->conn.handle, HCI_SERVICE_TYPE_BEST_EFFORT, 0, 0, 4000, 4000);
         if (gap_get_role(d->conn.handle) == HCI_ROLE_SLAVE) {
             gap_request_role(d->conn.btaddr, HCI_ROLE_MASTER);
         }
     }
 
     // Enviar notificación instantánea de conexión Bluetooth al host Xbox 360 / PC
-    if (tud_xinput_n_ready((uint8_t)slot)) {
-        tud_xinput_n_report((uint8_t)slot, &g_reports[slot], sizeof(xinput_report_t));
-    }
+    g_report_dirty[slot] = true;
+    bp32_xinput_flush_dirty_slot((uint8_t)slot);
 
-    // Diferir LED / barra de luz / vibración 180 ms para no saturar clones PS4 durante setup HID
+    // Diferir LED / barra de luz / vibración 180 ms para no saturar clones PS4/PS3 durante setup HID
     btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
     btstack_run_loop_set_timer_context(&g_ready_feedback_timers[slot], (void*)(uintptr_t)slot);
     btstack_run_loop_set_timer_handler(&g_ready_feedback_timers[slot], ready_feedback_timer_handler);
     btstack_run_loop_set_timer(&g_ready_feedback_timers[slot], 180);
     btstack_run_loop_add_timer(&g_ready_feedback_timers[slot]);
 
-    if (g_connected_count < CFG_TUD_XINPUT) {
-        uni_bt_start_scanning_and_autoconnect_safe();
-    } else {
+    if (g_connected_count >= CFG_TUD_XINPUT) {
+        btstack_run_loop_remove_timer(&g_scan_window_timer);
+        g_scan_window_active = false;
         uni_bt_stop_scanning_safe();
+    } else {
+        // Mantener búsqueda activa 10 s tras conectar un mando y luego silenciar Inquiry/BLE scan para cero lag
+        schedule_scan_auto_stop(10000);
     }
 
     return UNI_ERROR_SUCCESS;
@@ -399,20 +442,23 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
     int slot = find_slot_for_device(d);
     if (slot >= 0) {
         btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
-        g_slot_devices[slot]       = NULL;
-        g_last_rumble_strong[slot] = 0;
-        g_last_rumble_weak[slot]   = 0;
-        g_last_rumble_ms[slot]     = 0;
-        g_last_led_mask[slot]      = 0xFF;
+        g_slot_devices[slot]        = NULL;
+        g_combo_hold_start_ms[slot] = 0;
+        g_combo_pairing_latched[slot] = false;
+        g_last_rumble_strong[slot]  = 0;
+        g_last_rumble_weak[slot]    = 0;
+        g_last_rumble_ms[slot]      = 0;
+        g_last_led_mask[slot]       = 0xFF;
         update_connected_count();
         reset_report_idle(&g_reports[slot], false, PICO_BT_KIND_NONE);
-
-        if (tud_xinput_n_ready((uint8_t)slot)) {
-            tud_xinput_n_report((uint8_t)slot, &g_reports[slot], sizeof(xinput_report_t));
-        }
+        g_report_dirty[slot] = true;
+        bp32_xinput_flush_dirty_slot((uint8_t)slot);
     }
 
-    uni_bt_start_scanning_and_autoconnect_safe();
+    // Reabrir escaneo solo si no queda ningún mando jugando; si hay mandos activos, Page Scan basta para reconectar
+    if (g_connected_count == 0) {
+        open_pairing_scan_window(0);
+    }
 }
 
 static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* ctl) {
@@ -482,12 +528,30 @@ static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* 
         }
     }
 
-    if (memcmp(&g_reports[slot], &rep, sizeof(xinput_report_t)) != 0) {
-        g_reports[slot] = rep;
-        // Empujar cambios de estado inmediatamente por USB para mínima latencia de entrada
-        if (tud_xinput_n_ready((uint8_t)slot)) {
-            tud_xinput_n_report((uint8_t)slot, &g_reports[slot], sizeof(xinput_report_t));
+    // Atajo para abrir emparejamiento de nuevos mandos (Select/Share/Back + Start mantenidos 800 ms)
+    if ((rep.buttons_0 & (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) == (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) {
+        uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+        if (g_combo_hold_start_ms[slot] == 0) {
+            g_combo_hold_start_ms[slot] = now_ms ? now_ms : 1;
+        } else if (!g_combo_pairing_latched[slot] && (now_ms - g_combo_hold_start_ms[slot]) >= 800u) {
+            g_combo_pairing_latched[slot] = true;
+            if (g_connected_count < CFG_TUD_XINPUT) {
+                open_pairing_scan_window(30000);
+                if (d->report_parser.play_dual_rumble != NULL) {
+                    d->report_parser.play_dual_rumble(d, 0, 80, 90, 90);
+                }
+            }
         }
+    } else {
+        g_combo_hold_start_ms[slot]   = 0;
+        g_combo_pairing_latched[slot] = false;
+    }
+
+    if (memcmp(&g_reports[slot], &rep, sizeof(xinput_report_t)) != 0) {
+        g_reports[slot]      = rep;
+        g_report_dirty[slot] = true;
+        // Empujar de inmediato si el endpoint USB está libre; si está ocupado se enviará al completar TX
+        bp32_xinput_flush_dirty_slot((uint8_t)slot);
     }
 }
 
@@ -506,6 +570,9 @@ static void bp32_plat_on_oob_event(uni_platform_oob_event_t event, void* data) {
 //--------------------------------------------------------------------+
 void bp32_xinput_bridge_init(void) {
     memset(g_slot_devices, 0, sizeof(g_slot_devices));
+    memset((void*)g_report_dirty, 0, sizeof(g_report_dirty));
+    memset(g_combo_hold_start_ms, 0, sizeof(g_combo_hold_start_ms));
+    memset(g_combo_pairing_latched, 0, sizeof(g_combo_pairing_latched));
     memset(g_last_rumble_strong, 0, sizeof(g_last_rumble_strong));
     memset(g_last_rumble_weak, 0, sizeof(g_last_rumble_weak));
     memset(g_last_rumble_ms, 0, sizeof(g_last_rumble_ms));
@@ -540,6 +607,17 @@ void bp32_xinput_get_report(uint8_t player_idx, xinput_report_t* out_report) {
     *out_report = g_reports[player_idx];
 }
 
+void bp32_xinput_flush_dirty_slot(uint8_t player_idx) {
+    if (player_idx >= CFG_TUD_XINPUT || !g_report_dirty[player_idx]) {
+        return;
+    }
+    if (tud_xinput_n_ready(player_idx)) {
+        if (tud_xinput_n_report(player_idx, &g_reports[player_idx], sizeof(xinput_report_t))) {
+            g_report_dirty[player_idx] = false;
+        }
+    }
+}
+
 uint8_t bp32_xinput_get_connected_count(void) {
     return g_connected_count;
 }
@@ -566,7 +644,7 @@ void bp32_xinput_on_usb_out_packet(uint8_t player_idx, const uint8_t* buffer, ui
                 g_last_rumble_weak[player_idx]   = 0;
                 g_last_rumble_ms[player_idx]     = now_ms;
                 d->report_parser.play_dual_rumble(d, 0, 0, 0, 0);
-            } else if ((now_ms - g_last_rumble_ms[player_idx]) >= 45u) {
+            } else if ((now_ms - g_last_rumble_ms[player_idx]) >= 60u) {
                 g_last_rumble_strong[player_idx] = strong;
                 g_last_rumble_weak[player_idx]   = weak;
                 g_last_rumble_ms[player_idx]     = now_ms;

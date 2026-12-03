@@ -28,6 +28,9 @@ struct uni_platform* bp32_xinput_get_platform(void);
 // Copia de forma thread-safe el último paquete XInput de 20 bytes del jugador (0..3)
 void bp32_xinput_get_report(uint8_t player_idx, xinput_report_t* out_report);
 
+// Envía de inmediato el reporte pendiente si hubo un cambio reciente mientras USB estaba ocupado
+void bp32_xinput_flush_dirty_slot(uint8_t player_idx);
+
 // Devuelve cuántos mandos Bluetooth están actualmente listos (0..4)
 uint8_t bp32_xinput_get_connected_count(void);
 

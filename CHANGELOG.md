@@ -2,6 +2,22 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.0.0] - 2026-12-02
+
+### Corregido y Optimizado (Latencia Ultra-Baja + Arranque Seguro `ABadAvatar`)
+- **Arranque sin congelamientos en `ABadAvatar` con Pico W conectada (`UsbdSecPatchPlugin.cpp`, `xinput_device.c`, `main.c`):**
+  - Eliminados por completo `UsbdPowerDownNotification()`, `MmFreePhysicalMemory()` y `UsbdDriverEntry()` del plugin Xbox 360 para no desmontar ni corromper el pendrive `Usb:` del exploit `ABadAvatar`.
+  - La Pico W detecta si el host aún no acepta las interfaces XInput (`!tud_xinput_host_active()`) y realiza una reconexión USB suave no bloqueante (`tud_disconnect` / `tud_connect` 150 ms) tras `6000 ms` y cada `4500 ms` hasta que `WgcAddDevice` parcheado comienza el polling, sin tocar otros puertos USB.
+- **Reducción agresiva de latencia Bluetooth en PS3, PS4, Nintendo y Xbox (`bluepad32_xinput_bridge.c`, `usb_descriptors.c`, `main.c`):**
+  - **Cero contención de radio en CYW43439:** Se detiene automáticamente `gap_inquiry` y el escaneo BLE (`uni_bt_stop_scanning_safe()`) `10 s` después de vincular un mando (manteniendo **Page Scan** activo para reconexiones automáticas de mandos guardados). Para vincular mandos nuevos mientras se juega, basta mantener `Select/Back + Start` durante `800 ms` (`30 s` de ventana de emparejamiento).
+  - **Escaneo BLE y conexión rápida:** Ciclo de escaneo BLE ajustado a 25 % (`96 / 24` frente al 100 % previo de Bluepad32) e intervalo BLE de `7.5–11.25 ms` (`gap_set_connection_parameters`).
+  - **QoS y Watchdog Baseband BR/EDR (PS3 / PS4 / Nintendo):** `gap_qos_set(handle, HCI_SERVICE_TYPE_BEST_EFFORT, 0, 0, 4000, 4000)` para solicitar `T_poll` de `4 ms`, y `gap_enable_link_watchdog(20)` (`automatic_flush_timeout` de `20 ms`) para descartar tramas viejas atascadas y evitar acumulación de cola.
+  - **Pipeline USB `1000 Hz` sin colas atrasadas (inspirado en las lecciones de colas de *PepoMote*):** Endpoints IN USB ajustados a `bInterval = 1 ms`, callback `tud_xinput_n_tx_complete_cb()` con bandera `g_report_dirty[]` para reenvío inmediato al completarse la transferencia y keepalive espaciado a `16 ms` para no saturar `EP IN` con reportes repetidos.
+  - **Throttle para clones PS3/PS4:** Límite de vibración (`>= 60 ms`) para no saturar el canal doble `ctrl + intr` de clones PS3 ni los reportes `0x11` de clones PS4.
+- **Binarios (`v1.0`):**
+  - `Pico4XInputPlugin.xex`
+  - `pico_bluepad32_4xinput.uf2` (en GitHub Releases `v1.0`)
+
 ## [v0.9.1] - 2026-12-02
 
 ### Corregido y Optimizado
@@ -47,8 +63,3 @@ Todas las novedades relevantes de este proyecto se documentan aquí siguiendo ve
 - **Binarios precompilados (`releases/v0.9/`):**
   - `pico_bluepad32_4xinput.uf2`
   - `Pico4XInputPlugin.xex`
-
-### Pendiente para v1.0
-- Pulir notificaciones HUD (`XNotifyQueueUI`) en dashboards Retail `17559` bajo `ABadAvatar`.
-- Añadir combinación de botones para limpiar memorias Bluetooth o cambiar perfiles de mapeo.
-- Pruebas extendidas de vibración y reconexión con 4 mandos simultáneos en juegos cooperativos.

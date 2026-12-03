@@ -13,8 +13,17 @@
 #include "sdkconfig.h"
 
 static btstack_timer_source_t g_usb_poll_timer;
+static btstack_timer_source_t g_usb_reconnect_timer;
 static btstack_data_source_t  g_usb_poll_ds;
 static uint32_t               g_last_xinput_send_ms = 0;
+static uint32_t               g_last_usb_reconnect_ms = 0;
+static bool                   g_usb_reconnecting = false;
+
+static void flush_all_dirty_xinput_reports(void) {
+    for (uint8_t player = 0; player < CFG_TUD_XINPUT; player++) {
+        bp32_xinput_flush_dirty_slot(player);
+    }
+}
 
 static void send_ready_xinput_reports(void) {
     for (uint8_t player = 0; player < CFG_TUD_XINPUT; player++) {
@@ -26,6 +35,19 @@ static void send_ready_xinput_reports(void) {
     }
 }
 
+static void usb_reconnect_timer_handler(btstack_timer_source_t* ts) {
+    (void)ts;
+    g_usb_reconnecting = false;
+    tud_connect();
+}
+
+//--------------------------------------------------------------------+
+// Callbacks USB de TinyUSB: reenvío instantáneo sin colas atrasadas
+//--------------------------------------------------------------------+
+void tud_xinput_n_tx_complete_cb(uint8_t instance) {
+    bp32_xinput_flush_dirty_slot(instance);
+}
+
 //--------------------------------------------------------------------+
 // Data source de BTstack: atiende TinyUSB en cuanto llega tráfico BT/CYW43
 //--------------------------------------------------------------------+
@@ -33,19 +55,35 @@ static void usb_poll_ds_handler(btstack_data_source_t* ds, btstack_data_source_c
     (void)ds;
     (void)callback_type;
     tud_task_ext(0, false);
+    flush_all_dirty_xinput_reports();
 }
 
 //--------------------------------------------------------------------+
-// Timer periódico en Core 0: atiende TinyUSB y mantiene polling XInput
+// Timer periódico en Core 0: atiende TinyUSB, cambios pendientes y keepalive suave
 //--------------------------------------------------------------------+
 static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
-    // Procesar eventos pendientes de TinyUSB (enumeración, EP0, EP OUT)
+    // Procesar eventos pendientes de TinyUSB (enumeración, EP0, EP OUT, TX done)
     tud_task_ext(0, false);
+    flush_all_dirty_xinput_reports();
 
     uint32_t const now_ms = to_ms_since_boot(get_absolute_time());
-    if (now_ms - g_last_xinput_send_ms >= 2) {
+
+    // Keepalive poco frecuente (16 ms) cuando no hubo cambios, para dejar EP IN libre ante eventos BT
+    if (now_ms - g_last_xinput_send_ms >= 16) {
         g_last_xinput_send_ms = now_ms;
         send_ready_xinput_reports();
+    }
+
+    // Recuperación USB suave si la Pico W estaba enchufada en Retail antes de finalizar ABadAvatar
+    if (!tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting) {
+        if (now_ms >= 6000u && (now_ms - g_last_usb_reconnect_ms) >= 4500u) {
+            g_last_usb_reconnect_ms = now_ms;
+            g_usb_reconnecting = true;
+            tud_disconnect();
+            btstack_run_loop_set_timer_handler(&g_usb_reconnect_timer, usb_reconnect_timer_handler);
+            btstack_run_loop_set_timer(&g_usb_reconnect_timer, 150);
+            btstack_run_loop_add_timer(&g_usb_reconnect_timer);
+        }
     }
 
     btstack_run_loop_set_timer(ts, 1);

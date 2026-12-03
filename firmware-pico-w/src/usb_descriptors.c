@@ -56,8 +56,8 @@ uint8_t const * tud_descriptor_device_cb(void) {
     9, TUSB_DESC_INTERFACE, _itf_num, 0x00, 0x02, 0xFF, 0x5D, 0x01, 0x00, \
     /* XInput Specific Descriptor (17 bytes, bDescriptorType = 0x21) */ \
     17, 0x21, 0x00, 0x01, 0x01, 0x25, _ep_in, 0x14, 0x00, 0x00, 0x00, 0x00, 0x13, _ep_out, 0x08, 0x00, 0x00, \
-    /* Endpoint IN Descriptor (7 bytes) - Interrupt IN, 32 bytes, 4 ms */ \
-    7, TUSB_DESC_ENDPOINT, _ep_in, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(32), 4, \
+    /* Endpoint IN Descriptor (7 bytes) - Interrupt IN, 32 bytes, 1 ms (1000 Hz) */ \
+    7, TUSB_DESC_ENDPOINT, _ep_in, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(32), 1, \
     /* Endpoint OUT Descriptor (7 bytes) - Interrupt OUT, 32 bytes, 8 ms */ \
     7, TUSB_DESC_ENDPOINT, _ep_out, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(32), 8
 

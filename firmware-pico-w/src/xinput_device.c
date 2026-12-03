@@ -1,5 +1,6 @@
 #include "xinput_device.h"
 #include <string.h>
+#include <pico/time.h>
 
 // Estructura de estado interno por cada interfaz XInput (Player 1 a Player 4)
 typedef struct {
@@ -11,6 +12,8 @@ typedef struct {
 } xinputd_interface_t;
 
 CFG_TUSB_MEM_SECTION static xinputd_interface_t _xinputd_itf[CFG_TUD_XINPUT];
+static volatile bool     _xinput_host_active = false;
+static volatile uint32_t _xinput_last_xfer_ms = 0;
 
 //--------------------------------------------------------------------+
 // Funciones auxiliares e interfaz pública
@@ -45,6 +48,18 @@ bool tud_xinput_n_report(uint8_t instance, const void* report, uint16_t len) {
     return usbd_edpt_xfer(rhport, p_itf->ep_in, p_itf->ep_in_buf, len);
 }
 
+bool tud_xinput_host_active(void) {
+    return _xinput_host_active;
+}
+
+uint32_t tud_xinput_last_host_activity_ms(void) {
+    return _xinput_last_xfer_ms;
+}
+
+TU_ATTR_WEAK void tud_xinput_n_tx_complete_cb(uint8_t instance) {
+    (void) instance;
+}
+
 TU_ATTR_WEAK void tud_xinput_n_receive_cb(uint8_t instance, const uint8_t* buffer, uint16_t len) {
     (void) instance;
     (void) buffer;
@@ -56,6 +71,8 @@ TU_ATTR_WEAK void tud_xinput_n_receive_cb(uint8_t instance, const uint8_t* buffe
 //--------------------------------------------------------------------+
 static void xinputd_init(void) {
     tu_memclr(_xinputd_itf, sizeof(_xinputd_itf));
+    _xinput_host_active  = false;
+    _xinput_last_xfer_ms = 0;
     for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
         _xinputd_itf[i].itf_num = 0xFF;
     }
@@ -108,12 +125,17 @@ static bool xinputd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_
 }
 
 static bool xinputd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
-    (void) result;
-
     xinputd_interface_t* p_itf = get_itf_by_ep(ep_addr);
     TU_VERIFY(p_itf != NULL);
 
-    if (ep_addr == p_itf->ep_out) {
+    if (result == XFER_RESULT_SUCCESS) {
+        _xinput_host_active  = true;
+        _xinput_last_xfer_ms = to_ms_since_boot(get_absolute_time());
+    }
+
+    if (ep_addr == p_itf->ep_in) {
+        tud_xinput_n_tx_complete_cb(p_itf->itf_num);
+    } else if (ep_addr == p_itf->ep_out) {
         // Notificar paquete recibido del Host (por ejemplo comandos de vibración o LED)
         tud_xinput_n_receive_cb(p_itf->itf_num, p_itf->ep_out_buf, (uint16_t) xferred_bytes);
 
