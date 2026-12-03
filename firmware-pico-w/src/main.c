@@ -63,10 +63,10 @@ static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
         send_ready_xinput_reports();
     }
 
-    // Recuperación USB acotada (máx. 12 reintentos en ~63 s) si estaba enchufada en Retail antes de ABadAvatar
+    // Recuperación USB acotada (máx. 24 reintentos en ~123 s) si estaba enchufada en Retail antes de ABadAvatar
     static uint8_t usb_reconnect_attempts = 0;
     if (tud_mounted() && !tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting &&
-        usb_reconnect_attempts < 12u) {
+        usb_reconnect_attempts < 24u) {
         if (now_ms >= 8000u && (now_ms - g_last_usb_reconnect_ms) >= 5000u) {
             g_last_usb_reconnect_ms = now_ms;
             usb_reconnect_attempts++;

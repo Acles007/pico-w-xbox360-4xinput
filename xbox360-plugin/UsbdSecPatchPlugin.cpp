@@ -195,13 +195,16 @@ typedef int (*usbd_trb_callback_t)(DWORD trbPtr, int32_t status);
 struct PicoXInputSlot {
     volatile bool       interfaceActive;   // Endpoint IN (0x81..0x84) abierto por USBD
     volatile bool       btConnected;       // Mando Bluetooth activo en este slot
-    volatile bool       virtualBound;      // Vinculado en XAM via XamUserBindDeviceCallback si Wgc no lo hizo
+    volatile bool       virtualBound;      // Vinculado en XAM via XamUserBindDeviceCallback
     volatile uint8_t    btKind;            // 1=Xbox, 2=PS, 3=Nintendo, 4=Generico
-    volatile uint8_t    mappedUser;        // Índice Xbox (0..3) asignado por XAM/Wgc, o 0xFF si aún no se resuelve
+    volatile uint8_t    mappedUser;        // Índice Xbox (0..3) asignado por XAM/virtual bind, o 0xFF
+    volatile uint8_t    wgcUser;           // Índice Xbox (0..3) observado en EP OUT si Wgc lo enlazó, o 0xFF
     uint8_t             endpointInAddr;    // 0x81, 0x82, 0x83, 0x84
     deviceHandle*       devHandle;
-    DWORD               epInHandle;        // Handle interno devuelto por UsbdOpenEndpoint
-    DWORD               connectTick;       // Tick de conexión Bluetooth para esperar bind nativo de Wgc
+    DWORD               epInHandle;        // Handle interno EP IN devuelto por UsbdOpenEndpoint
+    DWORD               epOutHandle;       // Handle interno EP OUT devuelto por UsbdOpenEndpoint
+    DWORD               connectTick;       // Tick de conexión Bluetooth
+    DWORD               lastBindAttemptTick; // Backoff de reintento XamUserBindDeviceCallback
     usbd_trb_callback_t origTrbCallback;   // Callback original de WgcAddDevice
     volatile DWORD      packetNumber;
     XINPUT_GAMEPAD      gamepadState;
@@ -255,7 +258,9 @@ static void EnqueueHudNotification(const wchar_t* msg) {
 typedef usb_device_descriptor* (*usb_device_descriptor_func_t)(deviceHandle* handle);
 typedef NTSTATUS               (*usb_open_endpoint_func_t)(deviceHandle* handle, int transfertype, int endpointAddress, int maxPacketLength, int interval, DWORD* pEndpoint);
 typedef int                    (*usb_queue_async_transfer_func_t)(deviceHandle* handle, void* trb);
+typedef int                    (*usb_add_device_complete_func_t)(deviceHandle* handle, int statusCode);
 typedef NTSTATUS               (*usb_remove_device_complete_func_t)(deviceHandle* handle);
+typedef BOOL                   (*mm_is_address_valid_func_t)(PVOID VirtualAddress);
 typedef BYTE                   (*ke_get_current_process_type_func_t)();
 typedef void                   (*ke_set_current_process_type_func_t)(DWORD processType);
 typedef DWORD                  (*xam_input_send_xenon_button_press_func_t)(DWORD dwUserIndex);
@@ -265,7 +270,9 @@ typedef int                    (*xam_user_bind_device_callback_func_t)(unsigned 
 static usb_device_descriptor_func_t             UsbdGetDeviceDescriptor       = nullptr;
 static usb_open_endpoint_func_t                 UsbdOpenEndpointOrigPtr       = nullptr;
 static usb_queue_async_transfer_func_t          UsbdQueueAsyncTransferOrigPtr = nullptr;
+static void*                                    UsbdAddDeviceCompleteOrigPtr  = nullptr;
 static usb_remove_device_complete_func_t        UsbdRemoveDeviceCompletePtr   = nullptr;
+static mm_is_address_valid_func_t               MmIsAddressValidPtr           = nullptr;
 static ke_get_current_process_type_func_t       KeGetCurrentProcessTypePtr    = nullptr;
 static ke_set_current_process_type_func_t       KeSetCurrentProcessTypePtr    = nullptr;
 static xam_input_send_xenon_button_press_func_t XamInputSendXenonButtonPress  = nullptr;
@@ -279,11 +286,16 @@ static void* NotificationPatchPtr         = nullptr;
 
 static bool          g_IsDevkit                 = false;
 static volatile bool g_XboxReadyForVirtualBind  = false;
+static volatile DWORD g_PicoOpenThreadId        = 0;
+static volatile DWORD g_PicoOpenTick            = 0;
+static volatile bool  g_XamUserBindDetourInstalled = false;
 
 // Instancias de Detours PowerPC
 static Detour UsbdOpenEndpointDetour;
 static Detour UsbdQueueAsyncTransferDetour;
+static Detour UsbdAddDeviceCompleteDetour;
 static Detour UsbdRemoveDeviceCompleteDetour;
+static Detour XamUserBindDeviceDetour;
 static Detour XInputdReadStateDetour;
 static Detour XamInputGetStateDetour;
 static Detour XamInputGetCapabilitiesDetour;
@@ -326,6 +338,24 @@ static NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumb
 static DWORD XamInputGetStateHook(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STATE pState);
 static DWORD XamInputGetCapabilitiesExHook(DWORD unk, DWORD dwUserIndex, DWORD dwFlags, PXINPUT_CAPABILITIES_EX pCapabilities);
 
+static int CallOrigXamUserBindDevice(
+    unsigned int controllerId,
+    unsigned int context,
+    unsigned char category,
+    bool disconnect,
+    unsigned char* userIndex
+) {
+    if (g_XamUserBindDetourInstalled) {
+        return XamUserBindDeviceDetour.GetOriginal<xam_user_bind_device_callback_func_t>()(
+            controllerId, context, category, disconnect, userIndex
+        );
+    }
+    if (XamUserBindDeviceCallback) {
+        return XamUserBindDeviceCallback(controllerId, context, category, disconnect, userIndex);
+    }
+    return -1;
+}
+
 static void ReconcileVirtualBindings(void) {
     if (!g_XboxReadyForVirtualBind || !XamUserBindDeviceCallback) {
         return;
@@ -338,7 +368,7 @@ static void ReconcileVirtualBindings(void) {
         bool vbound = g_PicoSlots[slotIdx].virtualBound;
 
         if ((!iface || !bt) && vbound) {
-            XamUserBindDeviceCallback(
+            CallOrigXamUserBindDevice(
                 PICO_VIRTUAL_BIND_ID_BASE + slotIdx,
                 PICO_VIRTUAL_CONTEXT_BASE + slotIdx,
                 0,
@@ -349,44 +379,32 @@ static void ReconcileVirtualBindings(void) {
             g_PicoSlots[slotIdx].mappedUser   = 0xFF;
             __lwsync();
         } else if (iface && bt && !vbound) {
-            DWORD ctick = g_PicoSlots[slotIdx].connectTick;
-            if (ctick == 0 || (now - ctick) < 350u) {
+            // Si Wgc llegó a enlazar nativamente este slot y envió LED por EP OUT, evitar doble jugador en XAM
+            if (g_PicoSlots[slotIdx].wgcUser < PICO_XINPUT_NUM_INTERFACES) {
+                g_PicoSlots[slotIdx].mappedUser = g_PicoSlots[slotIdx].wgcUser;
+                __lwsync();
                 continue;
             }
 
-            DWORD targetUser = ResolveUserForPicoSlot(slotIdx);
-            bool wgcLive = false;
-            if (targetUser < PICO_XINPUT_NUM_INTERFACES &&
-                XamInputGetCapabilitiesExPtr &&
-                XamInputGetStatePtr) {
-                XINPUT_CAPABILITIES_EX caps = {};
-                XINPUT_STATE st = {};
-                DWORD capsStatus = XamInputGetCapabilitiesDetour.GetOriginal<decltype(&XamInputGetCapabilitiesExHook)>()(
-                    0, targetUser, 0, &caps
-                );
-                DWORD stateStatus = XamInputGetStateDetour.GetOriginal<decltype(&XamInputGetStateHook)>()(
-                    targetUser, 0, &st
-                );
-                if (capsStatus == ERROR_SUCCESS && stateStatus == ERROR_SUCCESS) {
-                    wgcLive = true;
-                }
+            DWORD lastTry = g_PicoSlots[slotIdx].lastBindAttemptTick;
+            if (lastTry != 0 && (now - lastTry) < 500u) {
+                continue;
             }
+            g_PicoSlots[slotIdx].lastBindAttemptTick = (now == 0) ? 1u : now;
 
-            if (!wgcLive) {
-                unsigned char boundUser = 0xFF;
-                XamUserBindDeviceCallback(
-                    PICO_VIRTUAL_BIND_ID_BASE + slotIdx,
-                    PICO_VIRTUAL_CONTEXT_BASE + slotIdx,
-                    0,
-                    false,
-                    &boundUser
-                );
-                if (boundUser < PICO_XINPUT_NUM_INTERFACES) {
-                    g_PicoSlots[slotIdx].mappedUser   = boundUser;
-                    g_PicoSlots[slotIdx].virtualBound = true;
-                    __lwsync();
-                    DbgPrint("Pico4XInput | Slot %u vinculado en XAM como User %u\n", slotIdx, (unsigned)boundUser);
-                }
+            unsigned char boundUser = 0xFF;
+            CallOrigXamUserBindDevice(
+                PICO_VIRTUAL_BIND_ID_BASE + slotIdx,
+                PICO_VIRTUAL_CONTEXT_BASE + slotIdx,
+                0,
+                false,
+                &boundUser
+            );
+            if (boundUser < PICO_XINPUT_NUM_INTERFACES) {
+                g_PicoSlots[slotIdx].mappedUser   = boundUser;
+                g_PicoSlots[slotIdx].virtualBound = true;
+                __lwsync();
+                DbgPrint("Pico4XInput | Slot %u vinculado en XAM como User %u\n", slotIdx, (unsigned)boundUser);
             }
         }
     }
@@ -396,12 +414,18 @@ static void ReconcileVirtualBindings(void) {
 static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
     (void)lpParam;
 
-    // Esperar a que ABadAvatar / Dashboard / HUD terminen de cargar sin reiniciar Usbd ni desmontar Usb:
-    Sleep(4500);
+    // Esperar a que ABadAvatar / XAM inicialicen servicios de perfil y entrada sin desmontar Usb:
+    Sleep(2000);
     g_XboxReadyForVirtualBind = true;
 
+    // Seguir conciliando binds cada 50 ms mientras esperamos el HUD del Dashboard para notificaciones
+    for (int i = 0; i < 50; i++) {
+        ReconcileVirtualBindings();
+        Sleep(50);
+    }
+
     // Confirmar visualmente en pantalla que el plugin y los parches están activos
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.0.3 activo", NULL);
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.0.4 activo", NULL);
     DWORD nextNotifyAllowedTick = GetTickCount() + 2200u;
 
     while (true) {
@@ -520,6 +544,7 @@ static void SnoopPico20ByteReport(uint8_t slotIdx, const uint8_t* rawBuf) {
 
     if (memcmp(&slot.gamepadState, &gp, sizeof(XINPUT_GAMEPAD)) != 0) {
         slot.gamepadState = gp;
+        __lwsync();
         slot.packetNumber++;
     } else {
         slot.gamepadState = gp;
@@ -533,6 +558,15 @@ static int HandleSlotTrbComplete(uint8_t slotIdx, DWORD trbPtr, int32_t status) 
 
     if (trb && status == 0 && trb->buffer) {
         SnoopPico20ByteReport(slotIdx, (const uint8_t*)trb->buffer);
+
+        // Si el slot ya está enlazado virtualmente via XamUserBindDeviceCallback, entregar trama neutra a Wgc
+        // para seguir sondeando USB sin riesgo de dobles pulsaciones si Wgc hubiera retenido algún canal.
+        if (g_PicoSlots[slotIdx].virtualBound && trb->length >= 20) {
+            uint8_t* raw = (uint8_t*)trb->buffer;
+            if (raw[0] == 0x00 && raw[1] == 0x14) {
+                memset(raw + 2, 0, 12);
+            }
+        }
     }
 
     if (trb && origCb) {
@@ -572,7 +606,7 @@ static int ResolvePicoSlotForUser(DWORD actualUser) {
         return -1;
     }
 
-    // Priorizar el índice exacto asignado por XAM cuando el slot usó bind virtual
+    // 1. Prioridad absoluta: índice exacto asignado por XAM cuando el slot usa bind virtual
     for (int i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
         if (g_PicoSlots[i].interfaceActive &&
             g_PicoSlots[i].btConnected &&
@@ -580,6 +614,20 @@ static int ResolvePicoSlotForUser(DWORD actualUser) {
             g_PicoSlots[i].mappedUser == actualUser) {
             return i;
         }
+    }
+
+    // 2. Si Wgc alcanzó a enlazar un slot antes que el bind virtual (EP OUT LED observado)
+    for (int i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
+        if (g_PicoSlots[i].interfaceActive &&
+            g_PicoSlots[i].btConnected &&
+            g_PicoSlots[i].wgcUser == actualUser) {
+            return i;
+        }
+    }
+
+    // 3. Fallback determinístico solo si XamUserBindDeviceCallback no está disponible en este kernel
+    if (XamUserBindDeviceCallback != nullptr) {
+        return -1;
     }
 
     // Reservar los primeros índices para mandos Xbox 360 cableados reales conectados
@@ -593,9 +641,6 @@ static int ResolvePicoSlotForUser(DWORD actualUser) {
     for (int i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
         if (g_PicoSlots[i].interfaceActive) {
             if (activeRank == targetRank) {
-                if (g_PicoSlots[i].virtualBound && g_PicoSlots[i].mappedUser != actualUser) {
-                    return -1;
-                }
                 return i;
             }
             activeRank++;
@@ -631,6 +676,9 @@ static DWORD ResolveUserForPicoSlot(uint8_t slotIdx) {
     if (g_PicoSlots[slotIdx].virtualBound && g_PicoSlots[slotIdx].mappedUser < PICO_XINPUT_NUM_INTERFACES) {
         return g_PicoSlots[slotIdx].mappedUser;
     }
+    if (g_PicoSlots[slotIdx].wgcUser < PICO_XINPUT_NUM_INTERFACES) {
+        return g_PicoSlots[slotIdx].wgcUser;
+    }
     int activeRank = 0;
     for (uint8_t i = 0; i < slotIdx; i++) {
         if (g_PicoSlots[i].interfaceActive) {
@@ -642,6 +690,83 @@ static DWORD ResolveUserForPicoSlot(uint8_t slotIdx) {
         return slotIdx;
     }
     return (DWORD)user;
+}
+
+static bool IsPicoWgcContext(unsigned int context) {
+    DWORD now = GetTickCount();
+    if (g_PicoOpenThreadId != 0 &&
+        g_PicoOpenThreadId == GetCurrentThreadId() &&
+        (now - g_PicoOpenTick) < 1500u) {
+        return true;
+    }
+
+    if (context == 0) {
+        return false;
+    }
+
+    for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
+        deviceHandle* h = g_PicoSlots[i].devHandle;
+        if (!g_PicoSlots[i].interfaceActive || !h) {
+            continue;
+        }
+        if (context == (unsigned int)(uintptr_t)h) {
+            return true;
+        }
+        if (MmIsAddressValidPtr && MmIsAddressValidPtr((PVOID)h)) {
+            DWORD drvCtx = *(DWORD*)h;
+            if (drvCtx != 0 && context == (unsigned int)drvCtx) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int XamUserBindDeviceHook(
+    unsigned int controllerId,
+    unsigned int context,
+    unsigned char category,
+    bool disconnect,
+    unsigned char* userIndex
+) {
+    // Permitir siempre nuestros enlaces virtuales propios (0xB5001000..0xB5001003)
+    if (controllerId >= PICO_VIRTUAL_BIND_ID_BASE &&
+        controllerId < (PICO_VIRTUAL_BIND_ID_BASE + PICO_XINPUT_NUM_INTERFACES)) {
+        return CallOrigXamUserBindDevice(controllerId, context, category, disconnect, userIndex);
+    }
+
+    // Si Wgc intenta registrar directamente en XAM una interfaz de la Pico W (bcdDevice 0x0490),
+    // dejamos que la llamada retorne éxito para Wgc pero liberamos de inmediato el UserIndex en XAM
+    // para impedir duplicados o bloqueos entre slots 1..4 y el enlace virtual determinístico.
+    if (!disconnect && IsPicoWgcContext(context)) {
+        unsigned char tempUser = 0xFF;
+        int res = CallOrigXamUserBindDevice(controllerId, context, category, false, &tempUser);
+        if (tempUser < PICO_XINPUT_NUM_INTERFACES) {
+            CallOrigXamUserBindDevice(controllerId, context, category, true, nullptr);
+        }
+        if (userIndex) {
+            *userIndex = tempUser;
+        }
+        return res;
+    }
+
+    return CallOrigXamUserBindDevice(controllerId, context, category, disconnect, userIndex);
+}
+
+static int UsbdAddDeviceCompleteHook(deviceHandle* handle, int statusCode) {
+    bool isPico = false;
+    for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
+        if (g_PicoSlots[i].devHandle == handle) {
+            isPico = true;
+            break;
+        }
+    }
+
+    int res = UsbdAddDeviceCompleteDetour.GetOriginal<usb_add_device_complete_func_t>()(handle, statusCode);
+    if (isPico && g_PicoOpenThreadId == GetCurrentThreadId()) {
+        g_PicoOpenThreadId = 0;
+    }
+    return res;
 }
 
 static NTSTATUS UsbdOpenEndpointHook(
@@ -666,6 +791,9 @@ static NTSTATUS UsbdOpenEndpointHook(
 
             // 2. Detectar conexión USB exclusiva de la Raspberry Pi Pico W (VID 0x045E, PID 0x028E, bcdDevice 0x0490)
             if (vid == PICO_XINPUT_VID && pid == PICO_XINPUT_PID && bcd == PICO_XINPUT_BCD_DEVICE) {
+                g_PicoOpenThreadId = GetCurrentThreadId();
+                g_PicoOpenTick     = GetTickCount();
+
                 if (!g_NotifiedDeviceConnected) {
                     g_NotifiedDeviceConnected = true;
                     EnqueueHudNotification(L"Dispositivo USB conectado");
@@ -676,11 +804,16 @@ static NTSTATUS UsbdOpenEndpointHook(
                     uint8_t slotIdx = (uint8_t)(epAddr - 0x81); // 0, 1, 2, 3
 
                     PicoXInputSlot& slot = g_PicoSlots[slotIdx];
-                    slot.endpointInAddr  = epAddr;
-                    slot.devHandle       = handle;
-                    slot.epInHandle      = *pEndpoint;
-                    slot.connectTick     = 0;
-                    slot.origTrbCallback = nullptr;
+                    if (slot.devHandle != handle) {
+                        slot.epOutHandle = 0;
+                    }
+                    slot.endpointInAddr      = epAddr;
+                    slot.devHandle           = handle;
+                    slot.epInHandle          = *pEndpoint;
+                    slot.connectTick         = 0;
+                    slot.lastBindAttemptTick = 0;
+                    slot.origTrbCallback     = nullptr;
+                    slot.wgcUser             = 0xFF;
                     if (!slot.virtualBound) {
                         slot.mappedUser = 0xFF;
                     }
@@ -701,10 +834,17 @@ static NTSTATUS UsbdOpenEndpointHook(
                         g_NotifiedAllFourInterfaces = true;
                         EnqueueHudNotification(L"4 interfaces XInput conectadas");
                     }
+                } else if (epAddr >= 0x01 && epAddr <= 0x04) {
+                    uint8_t slotIdx = (uint8_t)(epAddr - 0x01); // 0, 1, 2, 3
+                    g_PicoSlots[slotIdx].epOutHandle = *pEndpoint;
+                    g_PicoSlots[slotIdx].devHandle   = handle;
                 }
             }
             // Mando Xbox 360 cableado u oficial (bcdDevice != 0x0490): registrarlo sin modificar sus paquetes
             else if (vid == PICO_XINPUT_VID && pid == PICO_XINPUT_PID && epAddr == 0x81) {
+                if (g_PicoOpenThreadId == GetCurrentThreadId()) {
+                    g_PicoOpenThreadId = 0;
+                }
                 for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
                     if (!g_WiredSlots[i].active || g_WiredSlots[i].devHandle == handle) {
                         g_WiredSlots[i].active     = true;
@@ -721,17 +861,50 @@ static NTSTATUS UsbdOpenEndpointHook(
     return status;
 }
 
+static uint8_t DecodeXboxLedToUserIndex(uint8_t ledCode) {
+    switch (ledCode) {
+        case 0x02:
+        case 0x06:
+            return 0;
+        case 0x03:
+        case 0x07:
+            return 1;
+        case 0x04:
+        case 0x08:
+            return 2;
+        case 0x05:
+        case 0x09:
+            return 3;
+        default:
+            return 0xFF;
+    }
+}
+
 static int UsbdQueueAsyncTransferHook(deviceHandle* handle, void* trbVoid) {
     UsbTrb* trb = (UsbTrb*)trbVoid;
     if (trb && trb->endpoint != 0) {
-        // Capturar TRBs de nuestra Pico W sin usar trb->controllerIndex (es ID de bus OHCI, no jugador Xbox)
+        // Capturar TRBs IN y LEDs OUT de nuestra Pico W sin usar trb->controllerIndex (ID de bus OHCI)
         for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
-            if (g_PicoSlots[i].interfaceActive &&
-                g_PicoSlots[i].devHandle == handle &&
-                g_PicoSlots[i].epInHandle == trb->endpoint) {
+            if (!g_PicoSlots[i].interfaceActive || g_PicoSlots[i].devHandle != handle) {
+                continue;
+            }
+            if (g_PicoSlots[i].epInHandle == trb->endpoint) {
                 if (trb->callback != 0 && trb->callback != (DWORD)kSlotTrbCallbacks[i]) {
                     g_PicoSlots[i].origTrbCallback = (usbd_trb_callback_t)trb->callback;
                     trb->callback = (DWORD)kSlotTrbCallbacks[i];
+                }
+                break;
+            }
+            if (g_PicoSlots[i].epOutHandle != 0 &&
+                g_PicoSlots[i].epOutHandle == trb->endpoint &&
+                trb->buffer != nullptr &&
+                trb->length >= 3) {
+                const uint8_t* outBuf = (const uint8_t*)trb->buffer;
+                if (outBuf[0] == 0x01 && outBuf[1] == 0x03) {
+                    uint8_t u = DecodeXboxLedToUserIndex(outBuf[2]);
+                    if (u < PICO_XINPUT_NUM_INTERFACES && !g_PicoSlots[i].virtualBound) {
+                        g_PicoSlots[i].wgcUser = u;
+                    }
                 }
                 break;
             }
@@ -755,18 +928,21 @@ static NTSTATUS UsbdRemoveDeviceCompleteHook(deviceHandle* handle) {
         }
 
         if (g_PicoSlots[i].interfaceActive && g_PicoSlots[i].devHandle == handle) {
-            g_PicoSlots[i].interfaceActive = false;
-            g_PicoSlots[i].btConnected     = false;
-            g_PicoSlots[i].btKind          = PICO_BT_KIND_NONE;
-            g_PicoSlots[i].connectTick     = 0;
+            g_PicoSlots[i].interfaceActive     = false;
+            g_PicoSlots[i].btConnected         = false;
+            g_PicoSlots[i].btKind              = PICO_BT_KIND_NONE;
+            g_PicoSlots[i].connectTick         = 0;
+            g_PicoSlots[i].lastBindAttemptTick = 0;
+            g_PicoSlots[i].wgcUser             = 0xFF;
             if (!g_PicoSlots[i].virtualBound) {
-                g_PicoSlots[i].mappedUser  = 0xFF;
+                g_PicoSlots[i].mappedUser      = 0xFF;
             }
-            g_PicoSlots[i].devHandle       = nullptr;
-            g_PicoSlots[i].epInHandle      = 0;
-            g_PicoSlots[i].origTrbCallback = nullptr;
-            g_PrevBtConnected[i]           = false;
-            g_ActiveInterfacesBitmask     &= ~(1 << i);
+            g_PicoSlots[i].devHandle           = nullptr;
+            g_PicoSlots[i].epInHandle          = 0;
+            g_PicoSlots[i].epOutHandle         = 0;
+            g_PicoSlots[i].origTrbCallback     = nullptr;
+            g_PrevBtConnected[i]               = false;
+            g_ActiveInterfacesBitmask         &= ~(1 << i);
             removedPico = true;
         }
     }
@@ -793,14 +969,16 @@ static NTSTATUS XInputdReadStateHook(
         dwDeviceContext < (PICO_VIRTUAL_CONTEXT_BASE + PICO_XINPUT_NUM_INTERFACES)) {
         uint8_t slotIdx = (uint8_t)(dwDeviceContext - PICO_VIRTUAL_CONTEXT_BASE);
         if (g_PicoSlots[slotIdx].interfaceActive && g_PicoSlots[slotIdx].btConnected) {
+            DWORD pktNum = g_PicoSlots[slotIdx].packetNumber;
+            __lwsync();
             if (pdwPacketNumber) {
-                *pdwPacketNumber = g_PicoSlots[slotIdx].packetNumber;
+                *pdwPacketNumber = pktNum;
             }
             if (pInputData) {
                 *pInputData = g_PicoSlots[slotIdx].gamepadState;
             }
             if (pbUnknown) {
-                *pbUnknown = TRUE;
+                *pbUnknown = FALSE;
             }
             return 0; // STATUS_SUCCESS
         }
@@ -820,12 +998,20 @@ static DWORD XamInputGetStateHook(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STAT
         dwUserIndex, dwFlags, pState
     );
 
+    DWORD actualUser = dwUserIndex & 0xFF;
+    bool anyUser = (actualUser == 0xFF || actualUser == 0xFD || (dwFlags & 0x40000000u) != 0);
+    if (anyUser && origStatus == ERROR_SUCCESS) {
+        return origStatus;
+    }
+
     int slotIdx = ResolveConnectedPicoSlot(dwUserIndex, dwFlags);
     if (slotIdx >= 0) {
         if (!pState) {
             return ERROR_BAD_ARGUMENTS;
         }
-        pState->dwPacketNumber = g_PicoSlots[slotIdx].packetNumber;
+        DWORD pktNum = g_PicoSlots[slotIdx].packetNumber;
+        __lwsync();
+        pState->dwPacketNumber = pktNum;
         pState->Gamepad        = g_PicoSlots[slotIdx].gamepadState;
         return ERROR_SUCCESS;
     }
@@ -842,6 +1028,12 @@ static DWORD XamInputGetCapabilitiesExHook(
     DWORD origStatus = XamInputGetCapabilitiesDetour.GetOriginal<decltype(&XamInputGetCapabilitiesExHook)>()(
         unk, dwUserIndex, dwFlags, pCapabilities
     );
+
+    DWORD actualUser = dwUserIndex & 0xFF;
+    bool anyUser = (actualUser == 0xFF || actualUser == 0xFD || (dwFlags & 0x40000000u) != 0);
+    if (anyUser && origStatus == ERROR_SUCCESS) {
+        return origStatus;
+    }
 
     int slotIdx = ResolveConnectedPicoSlot(dwUserIndex, dwFlags);
     if (slotIdx >= 0) {
@@ -951,7 +1143,9 @@ static bool InitKernelAndXamHooks(void) {
     // Exportaciones de xboxkrnl.exe
     XexGetProcedureAddress(hKernel, 102, &KeGetCurrentProcessTypePtr);
     XexGetProcedureAddress(hKernel, 154, &KeSetCurrentProcessTypePtr);
+    XexGetProcedureAddress(hKernel, 191, &MmIsAddressValidPtr);
     XexGetProcedureAddress(hKernel, 486, &XInputdReadStatePtr);
+    XexGetProcedureAddress(hKernel, 740, &UsbdAddDeviceCompleteOrigPtr);
     XexGetProcedureAddress(hKernel, 747, &UsbdOpenEndpointOrigPtr);
     XexGetProcedureAddress(hKernel, 748, &UsbdQueueAsyncTransferOrigPtr);
     XexGetProcedureAddress(hKernel, 751, &UsbdRemoveDeviceCompletePtr);
@@ -964,13 +1158,30 @@ static bool InitKernelAndXamHooks(void) {
     XexGetProcedureAddress(hXam, 1183, &NotificationPatchPtr);
     XexGetProcedureAddress(hXam, 1286, &XamInputSendXenonButtonPress);
 
-    // Resolver XamUserBindDeviceCallback en Retail 17559 verificando firma exacta de instrucciones PPC
+    // Resolver XamUserBindDeviceCallback verificando firma exacta de instrucciones PPC:
+    // Retail 17559: 0x816D9060 | Devkit >= 17489: 0x817A34B8 (fuente: hiddriver360)
     if (!g_IsDevkit && XboxKrnlVersion->Build == 17559) {
+        const DWORD* bindInsns = (const DWORD*)0x816D9060;
+        if (bindInsns[0] == 0x7C8B2378u &&
+            bindInsns[1] == 0x7CA42B78u &&
+            bindInsns[2] == 0x54CA063Fu) {
+            XamUserBindDeviceCallback = (xam_user_bind_device_callback_func_t)0x816D9060;
+        }
+    } else if (g_IsDevkit && XboxKrnlVersion->Build >= 17489) {
         const DWORD* bindInsns = (const DWORD*)0x817A34B8;
         if (bindInsns[0] == 0x7C8B2378u &&
             bindInsns[1] == 0x7CA42B78u &&
             bindInsns[2] == 0x54CA063Fu) {
             XamUserBindDeviceCallback = (xam_user_bind_device_callback_func_t)0x817A34B8;
+        }
+    }
+
+    if (XamUserBindDeviceCallback) {
+        const DWORD* bindInsns = (const DWORD*)XamUserBindDeviceCallback;
+        if ((bindInsns[3] & 0xFC000000u) != 0x4C000000u) {
+            XamUserBindDeviceDetour = Detour((void*)XamUserBindDeviceCallback, (void*)XamUserBindDeviceHook);
+            g_XamUserBindDetourInstalled = XamUserBindDeviceDetour.Install();
+            FlushCodeCachePPC((void*)XamUserBindDeviceCallback, 32);
         }
     }
 
@@ -1000,6 +1211,12 @@ static bool InitKernelAndXamHooks(void) {
         UsbdQueueAsyncTransferDetour = Detour((void*)UsbdQueueAsyncTransferOrigPtr, (void*)UsbdQueueAsyncTransferHook);
         UsbdQueueAsyncTransferDetour.Install();
         FlushCodeCachePPC((void*)UsbdQueueAsyncTransferOrigPtr, 32);
+    }
+
+    if (UsbdAddDeviceCompleteOrigPtr) {
+        UsbdAddDeviceCompleteDetour = Detour((void*)UsbdAddDeviceCompleteOrigPtr, (void*)UsbdAddDeviceCompleteHook);
+        UsbdAddDeviceCompleteDetour.Install();
+        FlushCodeCachePPC((void*)UsbdAddDeviceCompleteOrigPtr, 32);
     }
 
     if (UsbdRemoveDeviceCompletePtr) {
@@ -1037,6 +1254,7 @@ static bool InitKernelAndXamHooks(void) {
     // Inicializar estado de slots antes de iniciar el hilo HUD (sin reiniciar UsbdPowerDownNotification para no congelar ABadAvatar)
     for (uint8_t i = 0; i < PICO_XINPUT_NUM_INTERFACES; i++) {
         g_PicoSlots[i].mappedUser  = 0xFF;
+        g_PicoSlots[i].wgcUser     = 0xFF;
         g_WiredSlots[i].mappedUser = 0xFF;
     }
 

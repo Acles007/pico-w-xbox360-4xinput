@@ -2,6 +2,21 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.0.4] - 2026-12-03
+
+### Corregido (Conflicto de Slots 1..4 en Xbox 360: Solo Funcionaba el Slot 2 / P2)
+- **Dirección Retail `17559` corregida en `XamUserBindDeviceCallback` (`UsbdSecPatchPlugin.cpp`):**
+  - Se corrigió la dirección PowerPC usada para Retail `17559` (`!g_IsDevkit`), que por error apuntaba a la dirección Devkit (`0x817A34B8`) y dejaba `XamUserBindDeviceCallback == nullptr`, impidiendo que `ReconcileVirtualBindings()` y `XInputdReadStateHook` enlazaran los slots `1, 3 y 4`. Ahora usa **`0x816D9060`** en Retail `17559` y **`0x817A34B8`** en Devkit `>= 17489`, con verificación de firma PPC e instalación segura de Detour.
+- **Aislamiento determinístico frente a `Wgc` (`XamUserBindDeviceHook`, `UsbdAddDeviceCompleteHook`, seguimiento `EP OUT`):**
+  - Se eliminó la heurística `wgcLive` que confundía mandos inalámbricos RF Xbox 360 o canales `Wgc` parcialmente enlazados (`0x82` / Slot 2) e impedía enlazar `Slot 1, 3 y 4` en `XAM`.
+  - Ahora cada mando Bluetooth conectado en la Pico W (`Slot 1..4`) se vincula de forma determinística mediante `XamUserBindDeviceCallback` (`0x10005000..0x10005003`), sincronizando `mappedUser` en `XInputdReadStateHook`, `XamInputGetStateHook`, `XamInputGetCapabilitiesExHook`, `XamInputSetStateHook` y `XamInputSendXenonButtonPress` sin sobrescribir mandos Xbox 360 reales (cableados o RF) en consultas `XUSER_INDEX_ANY` y evitando doble jugador con `Wgc`.
+  - Corregido `*pbUnknown = FALSE` en `XInputdReadStateHook` (alineado con `hiddriver360`), añadida barrera `__lwsync()` entre `gamepadState` y `packetNumber`, y conciliación continua cada `50 ms` desde `NotificationWorkerThread` sin quedar bloqueada durante los popups HUD de `2.5 s`.
+- **Conservada cero latencia y compatibilidad `ABadAvatar` (`main.c`, `bluepad32_xinput_bridge.c`):**
+  - Se mantienen intactos los ajustes Bluetooth/GAP de `v1.0.3` que eliminaron por completo la latencia en Nintendo, PS3 y PS4 y conservan el guardado en Flash; se amplía el reintento de reconexión USB suave en `main.c` a `24` intentos (`~123 s`, solo cuando `tud_mounted() && !tud_xinput_host_active()`) para cubrir arranques lentos de `ABadAvatar`.
+- **Binarios (`v1.0.4`):**
+  - `Pico4XInputPlugin.xex` (`Pico4XInputPlugin v1.0.4 activo`)
+  - `pico_bluepad32_4xinput.uf2` (en `releases/v1.0.4/` y GitHub Releases `v1.0.4`)
+
 ## [v1.0.3] - 2026-12-03
 
 ### Corregido (Lag de ~2 s en Nintendo/Genéricos + Botones/Joysticks en PS3/PS4 en Xbox 360)
