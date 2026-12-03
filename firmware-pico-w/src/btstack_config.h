@@ -2,7 +2,8 @@
 #define _PICO_BTSTACK_BTSTACK_CONFIG_H
 
 // Características de BTstack para mandos Bluetooth Classic (BR/EDR) + BLE (HOGP)
-#define ENABLE_LOG_INFO
+// Nota: se desactiva ENABLE_LOG_INFO para evitar latencia por UART durante polling BT/USB
+// #define ENABLE_LOG_INFO
 #define ENABLE_LOG_ERROR
 #define ENABLE_PRINTF_HEXDUMP
 #define ENABLE_SCO_OVER_HCI
@@ -41,11 +42,11 @@
 #define MAX_NR_BNEP_SERVICES                        1
 #define MAX_NR_BTSTACK_LINK_KEY_DB_MEMORY_ENTRIES   8
 #define MAX_NR_GATT_CLIENTS                         4
-#define MAX_NR_HCI_CONNECTIONS                      4
+#define MAX_NR_HCI_CONNECTIONS                      5
 #define MAX_NR_HID_HOST_CONNECTIONS                 4
 #define MAX_NR_HIDS_HOSTS                           4
 #define MAX_NR_HFP_CONNECTIONS                      1
-#define MAX_NR_L2CAP_CHANNELS                       14
+#define MAX_NR_L2CAP_CHANNELS                       16
 #define MAX_NR_L2CAP_SERVICES                       6
 #define MAX_NR_RFCOMM_CHANNELS                      1
 #define MAX_NR_RFCOMM_MULTIPLEXERS                  1

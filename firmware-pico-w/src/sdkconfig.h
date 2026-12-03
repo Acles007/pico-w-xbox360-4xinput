@@ -14,7 +14,7 @@
 #define CONFIG_BLUEPAD32_PLATFORM_CUSTOM
 #define CONFIG_TARGET_PICO_W
 
-// 2 == Info
-#define CONFIG_BLUEPAD32_LOG_LEVEL              2
+// 1 == Error only (evita bloqueos por UART a 115200 baudios durante polling BT/USB)
+#define CONFIG_BLUEPAD32_LOG_LEVEL              1
 
 #endif // SDKCONFIG_H

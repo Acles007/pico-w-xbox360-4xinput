@@ -1,8 +1,8 @@
-# Pico W 4-Player Bluetooth-to-XInput Hub para Xbox 360 & PC (v0.9)
+# Pico W 4-Player Bluetooth-to-XInput Hub para Xbox 360 & PC (v0.9.1)
 
 Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que emula **4 mandos de Xbox 360 (XInput) independientes** de forma simultánea y traduce hasta **4 mandos Bluetooth** (Xbox, PlayStation, Nintendo y genéricos) hacia **Xbox 360** (RGH / JTAG / **ABadAvatar 17559** / Devkit 17489) y **Windows PC**.
 
-> **Estado actual:** Versión **v0.9** (funcional en consola real Xbox 360 y PC; en fase de pulido de notificaciones HUD y detalles finales rumbo a v1.0).
+> **Estado actual:** Versión **v0.9.1** (parches para arranque pre-conectado en `ABadAvatar`, coexistencia con mandos cableados de Xbox 360, persistencia y baja latencia en clones PS4).
 
 ---
 
@@ -22,17 +22,17 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que 
 
 | Carpeta | Contenido |
 | :--- | :--- |
-| `firmware-pico-w/` | Código fuente en C para RP2040 (`Pico SDK` + `Bluepad32` + `TinyUSB` 4-XInput compuesto). |
+| `firmware-pico-w/` | Código fuente en C para RP2040 (`Pico SDK` + `Bluepad32` + `TinyUSB` 4-XInput compuesto) y parches BTstack (`patches/`). |
 | `xbox360-plugin/` | Código fuente en C++ PowerPC del plugin `.xex` para Xbox 360 (`XDK 21256.3` + `Detours` + `xkelib`). |
-| `releases/v0.9/` | Binarios listos para usar (`pico_bluepad32_4xinput.uf2` y `Pico4XInputPlugin.xex`). |
+| `releases/v0.9.1/` | Binarios listos para usar (`pico_bluepad32_4xinput.uf2` y `Pico4XInputPlugin.xex`). |
 
 ---
 
-## Características (v0.9)
+## Características (v0.9.1)
 
 ### 1. Firmware Raspberry Pi Pico W (`firmware-pico-w/`)
 - **Dispositivo USB Compuesto 4× XInput (TinyUSB):**
-  - VID/PID estándar (`0x045E` / `0x028E`) con **4 interfaces independientes**:
+  - VID/PID estándar (`0x045E` / `0x028E`, `bcdDevice = 0x0490`) con **4 interfaces independientes**:
     - `bInterfaceClass = 0xFF`, `bInterfaceSubClass = 0x5D`, `bInterfaceProtocol = 0x01`
     - Descriptor específico XInput de **17 bytes (`0x21`)** por interfaz.
   - Endpoints exclusivos por jugador:
@@ -59,13 +59,13 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB compuesto que 
 
 ---
 
-## Instalación Rápida (Binarios `v0.9`)
+## Instalación Rápida (Binarios `v0.9.1`)
 
 1. **Flashear la Raspberry Pi Pico W:**
    - Conecta la Pico W a tu PC manteniendo presionado el botón **BOOTSEL**.
-   - Copia `releases/v0.9/pico_bluepad32_4xinput.uf2` a la unidad `RPI-RP2`.
+   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v0.9.1`)** (o compílalo con `build_firmware.ps1`) y cópialo a la unidad `RPI-RP2`.
 2. **Instalar el Plugin en Xbox 360 (RGH / ABadAvatar / DashLaunch):**
-   - Copia `releases/v0.9/Pico4XInputPlugin.xex` a tu USB o disco duro (`Usb:\` o `Hdd:\`).
+   - Copia `releases/v0.9.1/Pico4XInputPlugin.xex` (o descárgalo de **GitHub Releases**) a tu USB o disco duro (`Usb:\` o `Hdd:\`).
    - Agrégalo a tu `launch.ini`:
      ```ini
      [Plugins]
@@ -87,6 +87,9 @@ cd firmware-pico-w
 git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk.git
 git -C pico-sdk submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver lib/btstack
 git clone --depth 1 https://github.com/ricardoquesada/bluepad32.git
+
+# Aplicar parche de persistencia PS4 genérico en BTstack (opcional recomendado)
+git -C pico-sdk/lib/btstack apply ../../../patches/btstack_ps4_bonding.patch
 
 # Compilar
 .\build_firmware.ps1

@@ -15,9 +15,10 @@ tusb_desc_device_t const desc_device = {
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
 
     // Microsoft Corp. / Xbox 360 Controller VID/PID estándar para carga automática de xusb22.sys
+    // bcdDevice 0x0490 identifica de forma única la Pico W frente a mandos cableados originales (0x0114)
     .idVendor           = 0x045E,
     .idProduct          = 0x028E,
-    .bcdDevice          = 0x0114,
+    .bcdDevice          = 0x0490,
 
     .iManufacturer      = 0x01,
     .iProduct           = 0x02,

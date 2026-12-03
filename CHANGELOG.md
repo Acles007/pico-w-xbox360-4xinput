@@ -2,6 +2,26 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v0.9.1] - 2026-12-02
+
+### Corregido y Optimizado
+- **Arranque con `ABadAvatar` y Pico W pre-conectada (`UsbdSecPatchPlugin.cpp`):**
+  - Movido el reinicio del stack USB (`UsbdPowerDownNotification` / `UsbdDriverEntry`) fuera de `DllMain` hacia el hilo en segundo plano tras una espera segura de `2500 ms` (y solo si `g_ActiveInterfacesBitmask == 0`), evitando carreras mientras `ABadAvatar` lee plugins desde `Usb:\`.
+  - Ajustada la espera inicial de notificaciones HUD (`XNotifyQueueUI`) para mostrar los avisos cuando el Dashboard ha terminado de cargar.
+- **Coexistencia con mandos Xbox 360 cableados (`usb_descriptors.c` + `UsbdSecPatchPlugin.cpp`):**
+  - Diferenciada la Pico W mediante `bcdDevice = 0x0490` (manteniendo `VID 0x045E` / `PID 0x028E`) frente a mandos Xbox 360 cableados estándar (`0x0114`).
+  - `UsbdOpenEndpointHook`, `UsbdQueueAsyncTransferHook` y `UsbdRemoveDeviceCompleteHook` filtran estrictamente `bcdDevice == 0x0490` para la Pico W y rastrean por separado los mandos Xbox 360 cableados (`trb->controllerIndex` y respaldo secuencial) mediante `ResolvePicoSlotForUser()`, evitando bloqueos mutuos y desplazando automáticamente los mandos Bluetooth a los puertos libres (`P2..P4`).
+- **Persistencia en Flash de mandos PS4 genéricos (`bluepad32_xinput_bridge.c` + `btstack_ps4_bonding.patch`):**
+  - Mantiene `GENERAL_BONDING` activo en `hci.c` aunque un clon PS4 envíe `NO_BONDING` durante el intercambio de capacidades IO SSP, y respalda cada `HCI_EVENT_LINK_KEY_NOTIFICATION` no nula directamente en Flash TLV (`gap_store_link_key_for_bd_addr`).
+  - Permite que mandos ya vinculados (`gap_bonded`) autentiquen al reconectar por L2CAP (`l2cap.c`) e inicia `gap_request_security_level(..., LEVEL_2)` al recibir `HCI_EVENT_CONNECTION_COMPLETE`.
+- **Latencia reducida en mandos PS4 genéricos y múltiples mandos (`bluepad32_xinput_bridge.c`, `main.c`, `sdkconfig.h`, `btstack_config.h`):**
+  - Desactivado `LM_LINK_POLICY_ENABLE_SNIFF_MODE` globalmente y por enlace (`HCI_EVENT_MODE_CHANGE` -> `gap_sniff_mode_exit`).
+  - Desactivado `gap_set_allow_role_switch(false)` y forzado rol **Master** (`gap_request_role(..., HCI_ROLE_MASTER)`) para evitar Scatternet cuando coexisten mandos distintos (ej. Nintendo + PS4).
+  - Deduplicación y limitación de tasa (`>= 45 ms`) de reportes USB OUT (rumble/LEDs), diferido inicial de barra RGB/vibración (`180 ms`), envío inmediato al cambiar reporte XInput, `btstack_data_source_t` para TinyUSB y desactivación de logs `INFO` por UART (`CONFIG_BLUEPAD32_LOG_LEVEL = 1`).
+- **Binarios actualizados (`releases/v0.9.1/`):**
+  - `pico_bluepad32_4xinput.uf2`
+  - `Pico4XInputPlugin.xex`
+
 ## [v0.9.0] - 2026-12-02
 
 ### Añadido / Implementado

@@ -1,6 +1,7 @@
 #include "bluepad32_xinput_bridge.h"
 
 #include <string.h>
+#include <btstack.h>
 #include <btstack_run_loop.h>
 #include <pico/cyw43_arch.h>
 #include <pico/time.h>
@@ -14,12 +15,22 @@
 //--------------------------------------------------------------------+
 // Estado de los 4 slots XInput (todo ejecutado en Core 0)
 //--------------------------------------------------------------------+
-static xinput_report_t    g_reports[CFG_TUD_XINPUT];
-static uni_hid_device_t*  g_slot_devices[CFG_TUD_XINPUT];
-static uint8_t            g_connected_count = 0;
+static xinput_report_t        g_reports[CFG_TUD_XINPUT];
+static uni_hid_device_t*      g_slot_devices[CFG_TUD_XINPUT];
+static uint8_t                g_connected_count = 0;
 
 static btstack_timer_source_t g_led_blink_timer;
 static bool                   g_led_toggle = false;
+
+static btstack_timer_source_t g_ready_feedback_timers[CFG_TUD_XINPUT];
+static uint8_t                g_last_rumble_strong[CFG_TUD_XINPUT];
+static uint8_t                g_last_rumble_weak[CFG_TUD_XINPUT];
+static uint32_t               g_last_rumble_ms[CFG_TUD_XINPUT];
+static uint8_t                g_last_led_mask[CFG_TUD_XINPUT];
+
+static btstack_packet_callback_registration_t g_hci_event_callback;
+static hci_con_handle_t       g_pending_policy_handles[CFG_TUD_XINPUT];
+static uint8_t                g_pending_policy_count = 0;
 
 // Colores RGB por jugador para mandos con barra de luz (PS4 DualShock 4, PS5 DualSense, etc.)
 static const uint8_t kPlayerLightbarColors[CFG_TUD_XINPUT][3] = {
@@ -148,6 +159,150 @@ static void status_led_timer_handler(btstack_timer_source_t* ts) {
 //--------------------------------------------------------------------+
 // Callbacks de Plataforma Bluepad32
 //--------------------------------------------------------------------+
+static void flush_pending_link_policy(void) {
+    if (g_pending_policy_count == 0 || !hci_can_send_command_packet_now()) {
+        return;
+    }
+
+    hci_con_handle_t handle = g_pending_policy_handles[0];
+    for (uint8_t i = 1; i < g_pending_policy_count; i++) {
+        g_pending_policy_handles[i - 1] = g_pending_policy_handles[i];
+    }
+    g_pending_policy_count--;
+
+    if (handle != UNI_BT_CONN_HANDLE_INVALID) {
+        // Desactivar Sniff Mode en el enlace ACL para evitar latencia en clones PS4/HID
+        hci_send_cmd(&hci_write_link_policy_settings, handle, LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
+    }
+}
+
+static void enqueue_disable_sniff_policy(hci_con_handle_t handle) {
+    if (handle == UNI_BT_CONN_HANDLE_INVALID) {
+        return;
+    }
+    for (uint8_t i = 0; i < g_pending_policy_count; i++) {
+        if (g_pending_policy_handles[i] == handle) {
+            flush_pending_link_policy();
+            return;
+        }
+    }
+    if (g_pending_policy_count < CFG_TUD_XINPUT) {
+        g_pending_policy_handles[g_pending_policy_count++] = handle;
+    }
+    flush_pending_link_policy();
+}
+
+static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    ARG_UNUSED(channel);
+    if (packet_type != HCI_EVENT_PACKET || !packet || size < 2) {
+        return;
+    }
+
+    uint8_t event = hci_event_packet_get_type(packet);
+    switch (event) {
+        case HCI_EVENT_COMMAND_COMPLETE:
+        case HCI_EVENT_COMMAND_STATUS:
+            flush_pending_link_policy();
+            break;
+
+        case HCI_EVENT_LINK_KEY_NOTIFICATION: {
+            if (size < 25u) break;
+            if (btstack_is_null(&packet[8], 16)) break;
+
+            bd_addr_t addr;
+            hci_event_link_key_request_get_bd_addr(packet, addr);
+            link_key_type_t incoming_type = (link_key_type_t)packet[24];
+
+            link_key_t existing_key;
+            link_key_type_t existing_type = INVALID_LINK_KEY;
+            bool has_existing = gap_get_link_key_for_bd_addr(addr, existing_key, &existing_type);
+
+            link_key_type_t final_type = incoming_type;
+            if (final_type == CHANGED_COMBINATION_KEY) {
+                final_type = has_existing ? existing_type : COMBINATION_KEY;
+            }
+
+            // Garantizar persistencia en Flash incluso si el mando clon PS4 no activó flag de bonding SSP
+            if (!has_existing || memcmp(existing_key, &packet[8], 16) != 0 || existing_type != final_type) {
+                gap_store_link_key_for_bd_addr(addr, &packet[8], final_type);
+            }
+            break;
+        }
+
+        case HCI_EVENT_CONNECTION_COMPLETE: {
+            if (size < 13u) break;
+            if (hci_event_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
+            if (hci_event_connection_complete_get_link_type(packet) != HCI_LINK_TYPE_ACL) break;
+
+            hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
+            bd_addr_t addr;
+            hci_event_connection_complete_get_bd_addr(packet, addr);
+
+            enqueue_disable_sniff_policy(handle);
+            gap_sniff_mode_exit(handle);
+
+            // Evitar Scatternet cuando coexisten mandos (Nintendo + PS4): mantener Pico W como Master
+            if (gap_get_role(handle) == HCI_ROLE_SLAVE) {
+                gap_request_role(addr, HCI_ROLE_MASTER);
+            }
+
+            // Si ya existe clave guardada en Flash, iniciar cifrado de inmediato al reconectar
+            link_key_t stored_key;
+            link_key_type_t stored_type;
+            if (gap_get_link_key_for_bd_addr(addr, stored_key, &stored_type) && !gap_authenticated(handle)) {
+                gap_request_security_level(handle, LEVEL_2);
+            }
+            break;
+        }
+
+        case HCI_EVENT_MODE_CHANGE: {
+            if (size < 8u) break;
+            if (hci_event_mode_change_get_status(packet) == ERROR_CODE_SUCCESS) {
+                uint8_t mode = hci_event_mode_change_get_mode(packet);
+                if (mode != 0) {
+                    hci_con_handle_t handle = hci_event_mode_change_get_handle(packet);
+                    gap_sniff_mode_exit(handle);
+                    enqueue_disable_sniff_policy(handle);
+                }
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+static void ready_feedback_timer_handler(btstack_timer_source_t* ts) {
+    int slot = (int)(uintptr_t)btstack_run_loop_get_timer_context(ts);
+    if (slot < 0 || slot >= CFG_TUD_XINPUT) {
+        return;
+    }
+
+    uni_hid_device_t* d = g_slot_devices[slot];
+    if (!d) {
+        return;
+    }
+
+    // Enviar feedback visual y vibración corta tras finalizar consultas iniciales de calibración PS4
+    if (d->report_parser.set_lightbar_color != NULL) {
+        d->report_parser.set_lightbar_color(
+            d,
+            kPlayerLightbarColors[slot][0],
+            kPlayerLightbarColors[slot][1],
+            kPlayerLightbarColors[slot][2]
+        );
+    } else if (d->report_parser.set_player_leds != NULL) {
+        uint8_t mask = (uint8_t)(1u << slot);
+        g_last_led_mask[slot] = mask;
+        d->report_parser.set_player_leds(d, mask);
+    }
+
+    if (d->report_parser.play_dual_rumble != NULL) {
+        d->report_parser.play_dual_rumble(d, 40, 100, 60, 110);
+    }
+}
+
 static void bp32_plat_init(int argc, const char** argv) {
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
@@ -157,6 +312,14 @@ static void bp32_plat_init(int argc, const char** argv) {
 }
 
 static void bp32_plat_on_init_complete(void) {
+    // Política Bluetooth de baja latencia: sin Sniff Mode y Pico W como Master único
+    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
+    gap_set_allow_role_switch(false);
+    gap_set_page_scan_activity(0x0200, 0x0024);
+
+    g_hci_event_callback.callback = &bt_hci_event_handler;
+    hci_add_event_handler(&g_hci_event_callback);
+
     // Listar claves guardadas en Flash y arrancar escaneo + autoconexión
     uni_bt_list_keys_unsafe();
     uni_bt_start_scanning_and_autoconnect_unsafe();
@@ -196,25 +359,30 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     uint8_t kind = classify_bt_controller(d);
     reset_report_idle(&g_reports[slot], true, kind);
 
-    // Asignar LED indicador de jugador (1..4) en Switch, Wii, PS3, PS5, 8BitDo, etc.
-    if (d->report_parser.set_player_leds != NULL) {
-        d->report_parser.set_player_leds(d, (uint8_t)(1u << slot));
+    g_last_rumble_strong[slot] = 0;
+    g_last_rumble_weak[slot]   = 0;
+    g_last_rumble_ms[slot]     = 0;
+    g_last_led_mask[slot]      = 0xFF;
+
+    if (d->conn.protocol == UNI_BT_CONN_PROTOCOL_BR_EDR && d->conn.handle != UNI_BT_CONN_HANDLE_INVALID) {
+        enqueue_disable_sniff_policy(d->conn.handle);
+        gap_sniff_mode_exit(d->conn.handle);
+        if (gap_get_role(d->conn.handle) == HCI_ROLE_SLAVE) {
+            gap_request_role(d->conn.btaddr, HCI_ROLE_MASTER);
+        }
     }
 
-    // Asignar color de barra de luz por jugador en PS4 / PS5
-    if (d->report_parser.set_lightbar_color != NULL) {
-        d->report_parser.set_lightbar_color(
-            d,
-            kPlayerLightbarColors[slot][0],
-            kPlayerLightbarColors[slot][1],
-            kPlayerLightbarColors[slot][2]
-        );
+    // Enviar notificación instantánea de conexión Bluetooth al host Xbox 360 / PC
+    if (tud_xinput_n_ready((uint8_t)slot)) {
+        tud_xinput_n_report((uint8_t)slot, &g_reports[slot], sizeof(xinput_report_t));
     }
 
-    // Vibración corta de confirmación al completar la vinculación
-    if (d->report_parser.play_dual_rumble != NULL) {
-        d->report_parser.play_dual_rumble(d, 0, 120, 80, 140);
-    }
+    // Diferir LED / barra de luz / vibración 180 ms para no saturar clones PS4 durante setup HID
+    btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
+    btstack_run_loop_set_timer_context(&g_ready_feedback_timers[slot], (void*)(uintptr_t)slot);
+    btstack_run_loop_set_timer_handler(&g_ready_feedback_timers[slot], ready_feedback_timer_handler);
+    btstack_run_loop_set_timer(&g_ready_feedback_timers[slot], 180);
+    btstack_run_loop_add_timer(&g_ready_feedback_timers[slot]);
 
     if (g_connected_count < CFG_TUD_XINPUT) {
         uni_bt_start_scanning_and_autoconnect_safe();
@@ -230,9 +398,18 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
 
     int slot = find_slot_for_device(d);
     if (slot >= 0) {
-        g_slot_devices[slot] = NULL;
+        btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
+        g_slot_devices[slot]       = NULL;
+        g_last_rumble_strong[slot] = 0;
+        g_last_rumble_weak[slot]   = 0;
+        g_last_rumble_ms[slot]     = 0;
+        g_last_led_mask[slot]      = 0xFF;
         update_connected_count();
         reset_report_idle(&g_reports[slot], false, PICO_BT_KIND_NONE);
+
+        if (tud_xinput_n_ready((uint8_t)slot)) {
+            tud_xinput_n_report((uint8_t)slot, &g_reports[slot], sizeof(xinput_report_t));
+        }
     }
 
     uni_bt_start_scanning_and_autoconnect_safe();
@@ -305,7 +482,13 @@ static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* 
         }
     }
 
-    g_reports[slot] = rep;
+    if (memcmp(&g_reports[slot], &rep, sizeof(xinput_report_t)) != 0) {
+        g_reports[slot] = rep;
+        // Empujar cambios de estado inmediatamente por USB para mínima latencia de entrada
+        if (tud_xinput_n_ready((uint8_t)slot)) {
+            tud_xinput_n_report((uint8_t)slot, &g_reports[slot], sizeof(xinput_report_t));
+        }
+    }
 }
 
 static const uni_property_t* bp32_plat_get_property(uni_property_idx_t idx) {
@@ -323,6 +506,12 @@ static void bp32_plat_on_oob_event(uni_platform_oob_event_t event, void* data) {
 //--------------------------------------------------------------------+
 void bp32_xinput_bridge_init(void) {
     memset(g_slot_devices, 0, sizeof(g_slot_devices));
+    memset(g_last_rumble_strong, 0, sizeof(g_last_rumble_strong));
+    memset(g_last_rumble_weak, 0, sizeof(g_last_rumble_weak));
+    memset(g_last_rumble_ms, 0, sizeof(g_last_rumble_ms));
+    memset(g_last_led_mask, 0xFF, sizeof(g_last_led_mask));
+    g_pending_policy_count = 0;
+
     for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
         reset_report_idle(&g_reports[i], false, PICO_BT_KIND_NONE);
     }
@@ -368,9 +557,19 @@ void bp32_xinput_on_usb_out_packet(uint8_t player_idx, const uint8_t* buffer, ui
         uint8_t strong = buffer[3];
         uint8_t weak   = buffer[4];
         if (d->report_parser.play_dual_rumble != NULL) {
+            if (strong == g_last_rumble_strong[player_idx] && weak == g_last_rumble_weak[player_idx]) {
+                return;
+            }
+            uint32_t now_ms = to_ms_since_boot(get_absolute_time());
             if (strong == 0 && weak == 0) {
+                g_last_rumble_strong[player_idx] = 0;
+                g_last_rumble_weak[player_idx]   = 0;
+                g_last_rumble_ms[player_idx]     = now_ms;
                 d->report_parser.play_dual_rumble(d, 0, 0, 0, 0);
-            } else {
+            } else if ((now_ms - g_last_rumble_ms[player_idx]) >= 45u) {
+                g_last_rumble_strong[player_idx] = strong;
+                g_last_rumble_weak[player_idx]   = weak;
+                g_last_rumble_ms[player_idx]     = now_ms;
                 d->report_parser.play_dual_rumble(d, 0, 250, weak, strong);
             }
         }
@@ -384,8 +583,11 @@ void bp32_xinput_on_usb_out_packet(uint8_t player_idx, const uint8_t* buffer, ui
         else if (pat == 0x04 || pat == 0x08) led_mask = 0x04;
         else if (pat == 0x05 || pat == 0x09) led_mask = 0x08;
 
-        if (d->report_parser.set_player_leds != NULL) {
-            d->report_parser.set_player_leds(d, led_mask);
+        if (led_mask != g_last_led_mask[player_idx]) {
+            g_last_led_mask[player_idx] = led_mask;
+            if (d->report_parser.set_player_leds != NULL) {
+                d->report_parser.set_player_leds(d, led_mask);
+            }
         }
     }
 }

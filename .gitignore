@@ -1,6 +1,7 @@
 # Build artifacts & downloaded SDKs / toolchains
 build/
 **/build/
+releases/**/*.uf2
 firmware-pico-w/pico-sdk/
 firmware-pico-w/bluepad32/
 firmware-pico-w/tools/
