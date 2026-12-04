@@ -2,6 +2,22 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.1.0] - 2026-12-03
+
+### Rediseño Arquitectónico Mayor (Solución Definitiva a Slots 1..4 en Xbox 360 + Coexistencia Dinámica)
+- **Eliminada por completo la dependencia del driver `Wgc` (`0x045E:0x028E`) para la Pico W (`usb_descriptors.c`, `xinput_device.c`, `UsbdSecPatchPlugin.cpp`):**
+  - **Causa raíz confirmada en consola:** Al exponer 4 interfaces XInput (`0xFF/0x5D/0x01`) bajo `VID 0x045E / PID 0x028E`, el driver interno `Wgc` de `xboxkrnl.exe` ocupaba de inmediato los 4 slots de jugador de la Xbox 360 (incluso sin mandos Bluetooth encendidos, impidiendo que `XamUserBindDeviceCallback` tuviera slots libres y devolviendo `0xFF`) y internamente solo procesaba la interfaz 2 (`EP 0x82 / 0x02`), dejando inoperativos los Slots 1, 3 y 4.
+  - **Nueva arquitectura Hub HID Atómico de 64 bytes (`VID 0x1209 / PID 0x3604`, clase HID `0x03`):**
+    - La Pico W transmite el estado completo de **los 4 mandos Bluetooth (`slots[0..3]`) dentro de una única trama atómica de 64 bytes por `EP IN 0x81`** (`250 Hz` / `4 ms` + envío inmediato ante cambios), haciendo matemáticamente imposible cualquier asimetría entre Slot 1, Slot 2, Slot 3 y Slot 4.
+    - `Pico4XInputPlugin.xex` intercepta `HidAddDevice` (`0x800E4D68` Retail `17559` / `0x8011AE38` Devkit `17489`) y `HidRemoveDevice` (`0x800E4D28` / `0x8011ADF8`, arquitectura probada de `hiddriver360`), configurando `EP IN 0x81` y `EP OUT 0x01` directamente sobre `USBD` sin intervención alguna de `Wgc`.
+- **Asignación dinámica bajo demanda de jugadores (`P1..P4`) y coexistencia real con mandos cableados/RF:**
+  - La Pico W ocupa **0 slots en Xbox 360** mientras no haya mandos Bluetooth encendidos.
+  - Cada mando Bluetooth que se enciende se enlaza dinámicamente en `XAM` mediante `XamUserBindDeviceCallback` (`0xA7553952 + slot`, contexto `0x10000005 + slot`) tomando el primer jugador libre (`P1..P4`), encendiendo su cuadrante en el Ring of Light y liberándolo al instante cuando el mando se apaga.
+  - Convive sin conflictos con 1, 2 o 3 mandos originales de Xbox 360 (cableados o inalámbricos RF), sincronizando por `EP OUT 0x01` tanto la **vibración (rumble)** como el **LED/barra RGB del mando** con el número de jugador real asignado por la Xbox 360.
+- **Mantenida cero latencia Bluetooth y arranque seguro en `ABadAvatar`:**
+  - Se conserva íntegra la pila Bluetooth/GAP de `v1.0.3` (cero latencia verificada en Nintendo, PS3 y PS4 y persistencia en Flash) y el reintento USB suave sin desmontar `Usb:`.
+- **Requisito importante de actualización:** Deben actualizarse **ambos** archivos (`pico_bluepad32_4xinput.uf2` y `Pico4XInputPlugin.xex`) a `v1.1.0`.
+
 ## [v1.0.4] - 2026-12-03
 
 ### Corregido (Conflicto de Slots 1..4 en Xbox 360: Solo Funcionaba el Slot 2 / P2)

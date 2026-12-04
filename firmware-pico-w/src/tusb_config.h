@@ -42,11 +42,11 @@ extern "C" {
 #define CFG_TUD_MIDI                0
 #define CFG_TUD_VENDOR              0
 
-// Número de interfaces XInput independientes (Player 1 a Player 4)
+// Número de slots lógicos de jugador gestionados por el Hub (Player 1 a Player 4)
 #define CFG_TUD_XINPUT              4
 
-// Tamaño de los buffers de endpoint XInput
-#define CFG_TUD_XINPUT_EP_BUFSIZE   32
+// Tamaño de los buffers de endpoint del Hub 4P (paquete atómico de 64 bytes)
+#define CFG_TUD_XINPUT_EP_BUFSIZE   64
 
 #ifdef __cplusplus
 }

@@ -13,9 +13,11 @@
 #endif
 
 //--------------------------------------------------------------------+
-// Estado de los 4 slots XInput (todo ejecutado en Core 0)
+// Estado de los 4 slots del Hub (todo ejecutado en Core 0)
 //--------------------------------------------------------------------+
-static xinput_report_t        g_reports[CFG_TUD_XINPUT];
+static pico_slot_state14_t    g_slot_states[CFG_TUD_XINPUT];
+static bool                   g_slot_connected[CFG_TUD_XINPUT];
+static uint8_t                g_assigned_xbox_user[CFG_TUD_XINPUT];
 static uni_hid_device_t*      g_slot_devices[CFG_TUD_XINPUT];
 static uint8_t                g_connected_count = 0;
 
@@ -23,7 +25,7 @@ static btstack_timer_source_t g_led_blink_timer;
 static bool                   g_led_toggle = false;
 
 static btstack_timer_source_t g_ready_feedback_timers[CFG_TUD_XINPUT];
-static volatile bool          g_report_dirty[CFG_TUD_XINPUT];
+static volatile bool          g_hub_report_dirty = false;
 static btstack_timer_source_t g_scan_window_timer;
 static bool                   g_scan_window_active = true;
 static uint32_t               g_combo_hold_start_ms[CFG_TUD_XINPUT];
@@ -107,13 +109,12 @@ static inline int16_t scale_bp32_axis_to_xinput(int32_t v, bool invert) {
     return (int16_t)scaled;
 }
 
-static void reset_report_idle(xinput_report_t* r, bool bt_connected, uint8_t bt_kind) {
-    memset(r, 0, sizeof(xinput_report_t));
-    r->report_id   = 0x00;
-    r->report_size = 0x14; // 20 bytes
-    r->reserved[0] = PICO_REPORT_MAGIC_BYTE0;
-    r->reserved[1] = bt_connected ? 1 : 0;
-    r->reserved[2] = bt_kind;
+static void reset_slot_idle(uint8_t slot, bool bt_connected, uint8_t bt_kind) {
+    uint8_t next_seq = (uint8_t)(g_slot_states[slot].seq + 1u);
+    memset(&g_slot_states[slot], 0, sizeof(pico_slot_state14_t));
+    g_slot_states[slot].bt_kind = bt_kind;
+    g_slot_states[slot].seq     = next_seq;
+    g_slot_connected[slot]      = bt_connected;
 }
 
 static int find_slot_for_device(const uni_hid_device_t* d) {
@@ -279,6 +280,32 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
     }
 }
 
+static void apply_player_indicator_to_device(int slot, uint8_t xbox_user) {
+    if (slot < 0 || slot >= CFG_TUD_XINPUT || xbox_user >= CFG_TUD_XINPUT) {
+        return;
+    }
+    uni_hid_device_t* d = g_slot_devices[slot];
+    if (!d) {
+        return;
+    }
+
+    if (d->report_parser.set_lightbar_color != NULL) {
+        d->report_parser.set_lightbar_color(
+            d,
+            kPlayerLightbarColors[xbox_user][0],
+            kPlayerLightbarColors[xbox_user][1],
+            kPlayerLightbarColors[xbox_user][2]
+        );
+    }
+    if (d->report_parser.set_player_leds != NULL) {
+        uint8_t mask = (uint8_t)(1u << xbox_user);
+        if (mask != g_last_led_mask[slot]) {
+            g_last_led_mask[slot] = mask;
+            d->report_parser.set_player_leds(d, mask);
+        }
+    }
+}
+
 static void ready_feedback_timer_handler(btstack_timer_source_t* ts) {
     int slot = (int)(uintptr_t)btstack_run_loop_get_timer_context(ts);
     if (slot < 0 || slot >= CFG_TUD_XINPUT) {
@@ -290,19 +317,10 @@ static void ready_feedback_timer_handler(btstack_timer_source_t* ts) {
         return;
     }
 
-    // Enviar feedback visual y vibración corta tras finalizar consultas iniciales de calibración PS4
-    if (d->report_parser.set_lightbar_color != NULL) {
-        d->report_parser.set_lightbar_color(
-            d,
-            kPlayerLightbarColors[slot][0],
-            kPlayerLightbarColors[slot][1],
-            kPlayerLightbarColors[slot][2]
-        );
-    } else if (d->report_parser.set_player_leds != NULL) {
-        uint8_t mask = (uint8_t)(1u << slot);
-        g_last_led_mask[slot] = mask;
-        d->report_parser.set_player_leds(d, mask);
-    }
+    uint8_t xbox_user = (g_assigned_xbox_user[slot] < CFG_TUD_XINPUT)
+                            ? g_assigned_xbox_user[slot]
+                            : (uint8_t)slot;
+    apply_player_indicator_to_device(slot, xbox_user);
 
     if (d->report_parser.play_dual_rumble != NULL) {
         d->report_parser.play_dual_rumble(d, 40, 100, 60, 110);
@@ -388,7 +406,8 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
 
     update_connected_count();
     uint8_t kind = classify_bt_controller(d);
-    reset_report_idle(&g_reports[slot], true, kind);
+    g_assigned_xbox_user[slot] = (uint8_t)slot;
+    reset_slot_idle((uint8_t)slot, true, kind);
 
     g_last_rumble_strong[slot] = 0;
     g_last_rumble_weak[slot]   = 0;
@@ -405,8 +424,8 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     }
 
     // Enviar notificación instantánea de conexión Bluetooth al host Xbox 360 / PC
-    g_report_dirty[slot] = true;
-    bp32_xinput_flush_dirty_slot((uint8_t)slot);
+    g_hub_report_dirty = true;
+    bp32_xinput_flush_dirty_hub();
 
     // Diferir LED / barra de luz / vibración 180 ms para no saturar clones PS4/PS3 durante setup HID
     btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
@@ -433,17 +452,18 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
     int slot = find_slot_for_device(d);
     if (slot >= 0) {
         btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
-        g_slot_devices[slot]        = NULL;
-        g_combo_hold_start_ms[slot] = 0;
+        g_slot_devices[slot]          = NULL;
+        g_assigned_xbox_user[slot]    = 0xFF;
+        g_combo_hold_start_ms[slot]   = 0;
         g_combo_pairing_latched[slot] = false;
-        g_last_rumble_strong[slot]  = 0;
-        g_last_rumble_weak[slot]    = 0;
-        g_last_rumble_ms[slot]      = 0;
-        g_last_led_mask[slot]       = 0xFF;
+        g_last_rumble_strong[slot]    = 0;
+        g_last_rumble_weak[slot]      = 0;
+        g_last_rumble_ms[slot]        = 0;
+        g_last_led_mask[slot]         = 0xFF;
         update_connected_count();
-        reset_report_idle(&g_reports[slot], false, PICO_BT_KIND_NONE);
-        g_report_dirty[slot] = true;
-        bp32_xinput_flush_dirty_slot((uint8_t)slot);
+        reset_slot_idle((uint8_t)slot, false, PICO_BT_KIND_NONE);
+        g_hub_report_dirty = true;
+        bp32_xinput_flush_dirty_hub();
     }
 
     // Reabrir escaneo solo si no queda ningún mando jugando; si hay mandos activos, Page Scan basta para reconectar
@@ -464,8 +484,10 @@ static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* 
         update_connected_count();
     }
 
-    xinput_report_t rep;
-    reset_report_idle(&rep, true, classify_bt_controller(d));
+    pico_slot_state14_t rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.bt_kind = classify_bt_controller(d);
+    rep.seq     = g_slot_states[slot].seq;
 
     if (ctl->klass == UNI_CONTROLLER_CLASS_GAMEPAD) {
         const uni_gamepad_t* gp = &ctl->gamepad;
@@ -538,11 +560,14 @@ static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* 
         g_combo_pairing_latched[slot] = false;
     }
 
-    if (memcmp(&g_reports[slot], &rep, sizeof(xinput_report_t)) != 0) {
-        g_reports[slot]      = rep;
-        g_report_dirty[slot] = true;
-        // Empujar de inmediato si el endpoint USB está libre; si está ocupado se enviará al completar TX
-        bp32_xinput_flush_dirty_slot((uint8_t)slot);
+    g_slot_connected[slot] = true;
+    // Comparar los primeros 13 bytes (botones, gatillos, sticks y tipo BT, excluyendo seq)
+    if (memcmp(&g_slot_states[slot], &rep, 13) != 0) {
+        rep.seq = (uint8_t)(g_slot_states[slot].seq + 1u);
+        g_slot_states[slot] = rep;
+        g_hub_report_dirty  = true;
+        // Empujar trama atómica de 64B de inmediato si el endpoint USB está libre
+        bp32_xinput_flush_dirty_hub();
     }
 }
 
@@ -557,22 +582,21 @@ static void bp32_plat_on_oob_event(uni_platform_oob_event_t event, void* data) {
 }
 
 //--------------------------------------------------------------------+
-// API Pública del Puente Bluepad32 <-> TinyUSB XInput
+// API Pública del Puente Bluepad32 <-> TinyUSB Hub 4P (64 bytes)
 //--------------------------------------------------------------------+
 void bp32_xinput_bridge_init(void) {
     memset(g_slot_devices, 0, sizeof(g_slot_devices));
-    memset((void*)g_report_dirty, 0, sizeof(g_report_dirty));
+    memset(g_slot_states, 0, sizeof(g_slot_states));
+    memset(g_slot_connected, 0, sizeof(g_slot_connected));
+    memset(g_assigned_xbox_user, 0xFF, sizeof(g_assigned_xbox_user));
     memset(g_combo_hold_start_ms, 0, sizeof(g_combo_hold_start_ms));
     memset(g_combo_pairing_latched, 0, sizeof(g_combo_pairing_latched));
     memset(g_last_rumble_strong, 0, sizeof(g_last_rumble_strong));
     memset(g_last_rumble_weak, 0, sizeof(g_last_rumble_weak));
     memset(g_last_rumble_ms, 0, sizeof(g_last_rumble_ms));
     memset(g_last_led_mask, 0xFF, sizeof(g_last_led_mask));
+    g_hub_report_dirty     = false;
     g_pending_policy_count = 0;
-
-    for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
-        reset_report_idle(&g_reports[i], false, PICO_BT_KIND_NONE);
-    }
 }
 
 struct uni_platform* bp32_xinput_get_platform(void) {
@@ -591,21 +615,32 @@ struct uni_platform* bp32_xinput_get_platform(void) {
     return &plat;
 }
 
-void bp32_xinput_get_report(uint8_t player_idx, xinput_report_t* out_report) {
-    if (!out_report || player_idx >= CFG_TUD_XINPUT) {
+void bp32_xinput_get_hub_report(pico_hub_report64_t* out_report) {
+    if (!out_report) {
         return;
     }
-    *out_report = g_reports[player_idx];
+    memset(out_report, 0, sizeof(pico_hub_report64_t));
+    out_report->magic0 = PICO_HUB_MAGIC0;
+    out_report->magic1 = PICO_HUB_MAGIC1;
+
+    uint8_t mask = 0;
+    for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
+        if (g_slot_connected[i] && g_slot_devices[i] != NULL) {
+            mask |= (uint8_t)(1u << i);
+        }
+        out_report->slots[i] = g_slot_states[i];
+    }
+    out_report->connected_mask = mask;
 }
 
-void bp32_xinput_flush_dirty_slot(uint8_t player_idx) {
-    if (player_idx >= CFG_TUD_XINPUT || !g_report_dirty[player_idx]) {
+void bp32_xinput_flush_dirty_hub(void) {
+    if (!g_hub_report_dirty || !tud_pico_hub_ready()) {
         return;
     }
-    if (tud_xinput_n_ready(player_idx)) {
-        if (tud_xinput_n_report(player_idx, &g_reports[player_idx], sizeof(xinput_report_t))) {
-            g_report_dirty[player_idx] = false;
-        }
+    pico_hub_report64_t report;
+    bp32_xinput_get_hub_report(&report);
+    if (tud_pico_hub_send(&report)) {
+        g_hub_report_dirty = false;
     }
 }
 
@@ -613,49 +648,50 @@ uint8_t bp32_xinput_get_connected_count(void) {
     return g_connected_count;
 }
 
-void bp32_xinput_on_usb_out_packet(uint8_t player_idx, const uint8_t* buffer, uint16_t len) {
-    if (!buffer || player_idx >= CFG_TUD_XINPUT || len < 3) {
+void bp32_xinput_on_usb_out_packet(const uint8_t* buffer, uint16_t len) {
+    if (!buffer || len < sizeof(pico_hub_out_cmd8_t)) {
         return;
     }
 
-    uni_hid_device_t* d = g_slot_devices[player_idx];
-    if (!d) return;
+    const pico_hub_out_cmd8_t* cmd = (const pico_hub_out_cmd8_t*)buffer;
+    if (cmd->magic0 != PICO_HUB_MAGIC0 || cmd->magic1 != PICO_HUB_OUT_MAGIC1) {
+        return;
+    }
 
-    // Paquete oficial de vibración XInput: [0x00, 0x08, 0x00, large_motor, small_motor, ...]
-    if (buffer[0] == 0x00 && buffer[1] == 0x08 && len >= 5) {
-        uint8_t strong = buffer[3];
-        uint8_t weak   = buffer[4];
+    uint8_t slot = cmd->slot_idx;
+    if (slot >= CFG_TUD_XINPUT) {
+        return;
+    }
+
+    uni_hid_device_t* d = g_slot_devices[slot];
+    if (!d) {
+        return;
+    }
+
+    if (cmd->cmd_type == PICO_HUB_OUT_CMD_LED) {
+        uint8_t xbox_user = cmd->arg0;
+        if (xbox_user < CFG_TUD_XINPUT) {
+            g_assigned_xbox_user[slot] = xbox_user;
+            apply_player_indicator_to_device((int)slot, xbox_user);
+        }
+    } else if (cmd->cmd_type == PICO_HUB_OUT_CMD_RUMBLE) {
+        uint8_t strong = cmd->arg0;
+        uint8_t weak   = cmd->arg1;
         if (d->report_parser.play_dual_rumble != NULL) {
-            if (strong == g_last_rumble_strong[player_idx] && weak == g_last_rumble_weak[player_idx]) {
+            if (strong == g_last_rumble_strong[slot] && weak == g_last_rumble_weak[slot]) {
                 return;
             }
             uint32_t now_ms = to_ms_since_boot(get_absolute_time());
             if (strong == 0 && weak == 0) {
-                g_last_rumble_strong[player_idx] = 0;
-                g_last_rumble_weak[player_idx]   = 0;
-                g_last_rumble_ms[player_idx]     = now_ms;
+                g_last_rumble_strong[slot] = 0;
+                g_last_rumble_weak[slot]   = 0;
+                g_last_rumble_ms[slot]     = now_ms;
                 d->report_parser.play_dual_rumble(d, 0, 0, 0, 0);
-            } else if ((now_ms - g_last_rumble_ms[player_idx]) >= 60u) {
-                g_last_rumble_strong[player_idx] = strong;
-                g_last_rumble_weak[player_idx]   = weak;
-                g_last_rumble_ms[player_idx]     = now_ms;
+            } else if ((now_ms - g_last_rumble_ms[slot]) >= 60u) {
+                g_last_rumble_strong[slot] = strong;
+                g_last_rumble_weak[slot]   = weak;
+                g_last_rumble_ms[slot]     = now_ms;
                 d->report_parser.play_dual_rumble(d, 0, 250, weak, strong);
-            }
-        }
-    }
-    // Paquete oficial de LED de jugador XInput: [0x01, 0x03, pattern]
-    else if (buffer[0] == 0x01 && buffer[1] == 0x03) {
-        uint8_t pat = buffer[2];
-        uint8_t led_mask = (uint8_t)(1u << player_idx);
-        if (pat == 0x02 || pat == 0x06) led_mask = 0x01;
-        else if (pat == 0x03 || pat == 0x07) led_mask = 0x02;
-        else if (pat == 0x04 || pat == 0x08) led_mask = 0x04;
-        else if (pat == 0x05 || pat == 0x09) led_mask = 0x08;
-
-        if (led_mask != g_last_led_mask[player_idx]) {
-            g_last_led_mask[player_idx] = led_mask;
-            if (d->report_parser.set_player_leds != NULL) {
-                d->report_parser.set_player_leds(d, led_mask);
             }
         }
     }

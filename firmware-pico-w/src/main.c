@@ -18,19 +18,11 @@ static uint32_t               g_last_xinput_send_ms = 0;
 static uint32_t               g_last_usb_reconnect_ms = 0;
 static bool                   g_usb_reconnecting = false;
 
-static void flush_all_dirty_xinput_reports(void) {
-    for (uint8_t player = 0; player < CFG_TUD_XINPUT; player++) {
-        bp32_xinput_flush_dirty_slot(player);
-    }
-}
-
-static void send_ready_xinput_reports(void) {
-    for (uint8_t player = 0; player < CFG_TUD_XINPUT; player++) {
-        if (tud_xinput_n_ready(player)) {
-            xinput_report_t report;
-            bp32_xinput_get_report(player, &report);
-            tud_xinput_n_report(player, &report, sizeof(xinput_report_t));
-        }
+static void send_keepalive_hub_report(void) {
+    if (tud_pico_hub_ready()) {
+        pico_hub_report64_t report;
+        bp32_xinput_get_hub_report(&report);
+        tud_pico_hub_send(&report);
     }
 }
 
@@ -41,33 +33,35 @@ static void usb_reconnect_timer_handler(btstack_timer_source_t* ts) {
 }
 
 //--------------------------------------------------------------------+
-// Callbacks USB de TinyUSB: reenvío inmediato si quedó cambio pendiente
+// Callback USB de TinyUSB: reenvío inmediato si quedó cambio pendiente
 //--------------------------------------------------------------------+
 void tud_xinput_n_tx_complete_cb(uint8_t instance) {
-    bp32_xinput_flush_dirty_slot(instance);
+    (void)instance;
+    bp32_xinput_flush_dirty_hub();
 }
 
 //--------------------------------------------------------------------+
-// Timer periódico en Core 0: atiende TinyUSB (1 ms) y polling XInput cada 4 ms
+// Timer periódico en Core 0: atiende TinyUSB (1 ms) y trama 64B cada 4 ms (250 Hz)
 //--------------------------------------------------------------------+
 static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
-    // Procesar eventos pendientes de TinyUSB (enumeración, EP0, EP OUT, TX done)
     tud_task_ext(0, false);
-    flush_all_dirty_xinput_reports();
+    bp32_xinput_flush_dirty_hub();
 
     uint32_t const now_ms = to_ms_since_boot(get_absolute_time());
 
-    // Mantener refresco USB estándar Xbox 360 cada 4 ms (250 Hz, bInterval=4)
+    // Mantener refresco USB a 250 Hz (4 ms, bInterval=4) con los 4 slots atómicos
     if (now_ms - g_last_xinput_send_ms >= 4) {
         g_last_xinput_send_ms = now_ms;
-        send_ready_xinput_reports();
+        send_keepalive_hub_report();
     }
 
-    // Recuperación USB acotada (máx. 24 reintentos en ~123 s) si estaba enchufada en Retail antes de ABadAvatar
+    // Recuperación USB suave (máx. 30 intentos en ~140 s) si fue conectada antes de cargar el plugin en ABadAvatar.
+    // Usa tud_pico_bus_enumerated() para actuar aunque el kernel sin parchear no haya enviado SET_CONFIGURATION,
+    // sin hacer nada cuando se alimenta desde un cargador de pared.
     static uint8_t usb_reconnect_attempts = 0;
-    if (tud_mounted() && !tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting &&
-        usb_reconnect_attempts < 24u) {
-        if (now_ms >= 8000u && (now_ms - g_last_usb_reconnect_ms) >= 5000u) {
+    if (tud_pico_bus_enumerated() && !tud_xinput_host_active() && !tud_suspended() && !g_usb_reconnecting &&
+        usb_reconnect_attempts < 30u) {
+        if (now_ms >= 6000u && (now_ms - g_last_usb_reconnect_ms) >= 4500u) {
             g_last_usb_reconnect_ms = now_ms;
             usb_reconnect_attempts++;
             g_usb_reconnecting = true;
@@ -82,20 +76,20 @@ static void usb_poll_timer_handler(btstack_timer_source_t* ts) {
     btstack_run_loop_add_timer(ts);
 }
 
-// Callback cuando la Xbox 360 / PC envía Rumble o LEDs (EP OUT 0x01..0x04)
+// Callback cuando la Xbox 360 envía comando de LED de jugador o Rumble (EP OUT 0x01)
 void tud_xinput_n_receive_cb(uint8_t instance, const uint8_t* buffer, uint16_t len) {
-    bp32_xinput_on_usb_out_packet(instance, buffer, len);
+    (void)instance;
+    bp32_xinput_on_usb_out_packet(buffer, len);
 }
 
 //--------------------------------------------------------------------+
-// Core 0: TinyUSB 4-XInput + CYW43439 + BTstack + Bluepad32
+// Core 0: TinyUSB 4P HID Hub + CYW43439 + BTstack + Bluepad32
 //--------------------------------------------------------------------+
 int main(void) {
     stdio_init_all();
 
     bp32_xinput_bridge_init();
 
-    // Inicializar pila USB Device (4 interfaces XInput compuestas)
     tusb_rhport_init_t dev_init = {
         .role  = TUSB_ROLE_DEVICE,
         .speed = TUSB_SPEED_AUTO
@@ -103,28 +97,21 @@ int main(void) {
     tusb_init(0, &dev_init);
     tud_task_ext(0, false);
 
-    // Inicializar CYW43439 + BTstack + TLV Flash Bank
     if (cyw43_arch_init()) {
         while (1) {
             tud_task_ext(0, false);
         }
     }
 
-    // Encender LED mientras arranca Bluepad32
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
 
-    // Registrar plataforma custom de 4 jugadores en Bluepad32
     uni_platform_set_custom(bp32_xinput_get_platform());
-
-    // Inicializar Bluepad32 (Xbox, PlayStation, Nintendo y Genéricos)
     uni_init(0, NULL);
 
-    // Iniciar timer de servicio USB dentro del run loop de BTstack (todo en Core 0)
     btstack_run_loop_set_timer_handler(&g_usb_poll_timer, usb_poll_timer_handler);
     btstack_run_loop_set_timer(&g_usb_poll_timer, 1);
     btstack_run_loop_add_timer(&g_usb_poll_timer);
 
-    // Bucle principal de BTstack (no retorna)
     btstack_run_loop_execute();
 
     return 0;

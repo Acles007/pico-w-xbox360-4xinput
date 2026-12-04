@@ -2,50 +2,35 @@
 #include <string.h>
 #include <pico/time.h>
 
-// Estructura de estado interno por cada interfaz XInput (Player 1 a Player 4)
 typedef struct {
     uint8_t itf_num;
     uint8_t ep_in;
     uint8_t ep_out;
     CFG_TUSB_MEM_ALIGN uint8_t ep_in_buf[CFG_TUD_XINPUT_EP_BUFSIZE];
-    CFG_TUSB_MEM_ALIGN uint8_t ep_out_buf[CFG_TUD_XINPUT_EP_BUFSIZE];
-} xinputd_interface_t;
+    CFG_TUSB_MEM_ALIGN uint8_t ep_out_buf[32];
+} pico_hub_itf_t;
 
-CFG_TUSB_MEM_SECTION static xinputd_interface_t _xinputd_itf[CFG_TUD_XINPUT];
-static volatile bool     _xinput_host_active = false;
+CFG_TUSB_MEM_SECTION static pico_hub_itf_t _hub_itf;
+static volatile bool     _xinput_host_active  = false;
+static volatile bool     _usb_bus_enumerated  = false;
 static volatile uint32_t _xinput_last_xfer_ms = 0;
 
-//--------------------------------------------------------------------+
-// Funciones auxiliares e interfaz pública
-//--------------------------------------------------------------------+
-static inline xinputd_interface_t* get_itf_by_ep(uint8_t ep_addr) {
-    for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
-        if (_xinputd_itf[i].ep_in == ep_addr || _xinputd_itf[i].ep_out == ep_addr) {
-            return &_xinputd_itf[i];
-        }
-    }
-    return NULL;
-}
-
-bool tud_xinput_n_ready(uint8_t instance) {
-    if (instance >= CFG_TUD_XINPUT) return false;
+bool tud_pico_hub_ready(void) {
     uint8_t const rhport = 0;
-    uint8_t const ep_in = _xinputd_itf[instance].ep_in;
+    uint8_t const ep_in  = _hub_itf.ep_in;
     return tud_ready() && (ep_in != 0) && !usbd_edpt_busy(rhport, ep_in);
 }
 
-bool tud_xinput_n_report(uint8_t instance, const void* report, uint16_t len) {
-    if (instance >= CFG_TUD_XINPUT) return false;
-    if (len > CFG_TUD_XINPUT_EP_BUFSIZE) return false;
-    if (!tud_xinput_n_ready(instance)) return false;
-
+bool tud_pico_hub_send(const pico_hub_report64_t* report) {
+    if (!report || !tud_pico_hub_ready()) {
+        return false;
+    }
     uint8_t const rhport = 0;
-    xinputd_interface_t* p_itf = &_xinputd_itf[instance];
-
-    if (!usbd_edpt_claim(rhport, p_itf->ep_in)) return false;
-
-    memcpy(p_itf->ep_in_buf, report, len);
-    return usbd_edpt_xfer(rhport, p_itf->ep_in, p_itf->ep_in_buf, len);
+    if (!usbd_edpt_claim(rhport, _hub_itf.ep_in)) {
+        return false;
+    }
+    memcpy(_hub_itf.ep_in_buf, report, sizeof(pico_hub_report64_t));
+    return usbd_edpt_xfer(rhport, _hub_itf.ep_in, _hub_itf.ep_in_buf, sizeof(pico_hub_report64_t));
 }
 
 bool tud_xinput_host_active(void) {
@@ -54,6 +39,14 @@ bool tud_xinput_host_active(void) {
     }
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
     return (uint32_t)(now_ms - _xinput_last_xfer_ms) < 2500u;
+}
+
+bool tud_pico_bus_enumerated(void) {
+    return _usb_bus_enumerated;
+}
+
+void tud_pico_mark_bus_enumerated(void) {
+    _usb_bus_enumerated = true;
 }
 
 uint32_t tud_xinput_last_host_activity_ms(void) {
@@ -71,80 +64,93 @@ TU_ATTR_WEAK void tud_xinput_n_receive_cb(uint8_t instance, const uint8_t* buffe
 }
 
 //--------------------------------------------------------------------+
-// Callbacks del Class Driver Custom de TinyUSB (usbd_class_driver_t)
+// Callbacks del Class Driver Custom HID Hub 4P (usbd_class_driver_t)
 //--------------------------------------------------------------------+
-static void xinputd_init(void) {
-    tu_memclr(_xinputd_itf, sizeof(_xinputd_itf));
+static void pico_hub_init(void) {
+    tu_memclr(&_hub_itf, sizeof(_hub_itf));
+    _hub_itf.itf_num     = 0xFF;
     _xinput_host_active  = false;
     _xinput_last_xfer_ms = 0;
-    for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
-        _xinputd_itf[i].itf_num = 0xFF;
-    }
 }
 
-static void xinputd_reset(uint8_t rhport) {
+static void pico_hub_reset(uint8_t rhport) {
     (void) rhport;
-    xinputd_init();
+    pico_hub_init();
 }
 
-static uint16_t xinputd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint16_t max_len) {
-    // Validar que sea una interfaz XInput:
-    // bInterfaceClass = 0xFF, bInterfaceSubClass = 0x5D, bInterfaceProtocol = 0x01
-    TU_VERIFY(itf_desc->bInterfaceClass    == 0xFF &&
-              itf_desc->bInterfaceSubClass == 0x5D &&
-              itf_desc->bInterfaceProtocol == 0x01, 0);
+static uint16_t pico_hub_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint16_t max_len) {
+    TU_VERIFY(itf_desc->bInterfaceClass    == TUSB_CLASS_HID &&
+              itf_desc->bInterfaceSubClass == 0x00 &&
+              itf_desc->bInterfaceProtocol == 0x00, 0);
 
-    uint8_t const instance = itf_desc->bInterfaceNumber;
-    TU_VERIFY(instance < CFG_TUD_XINPUT, 0);
-
-    xinputd_interface_t* p_itf = &_xinputd_itf[instance];
-    p_itf->itf_num = instance;
+    _hub_itf.itf_num = itf_desc->bInterfaceNumber;
 
     uint16_t drv_len = sizeof(tusb_desc_interface_t);
     uint8_t const * p_desc = tu_desc_next(itf_desc);
 
-    // Saltar el descriptor específico XInput (0x21 de 17 bytes) y otros descriptores vendor
+    // Saltar descriptor HID (0x21 de 9 bytes) hasta llegar a los descriptores de Endpoint
     while (tu_desc_type(p_desc) != TUSB_DESC_ENDPOINT && drv_len < max_len) {
         drv_len += tu_desc_len(p_desc);
         p_desc   = tu_desc_next(p_desc);
     }
 
-    // Abrir el par de Endpoints (1 IN y 1 OUT) asignados a esta interfaz
-    TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_INTERRUPT, &p_itf->ep_out, &p_itf->ep_in), 0);
+    TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_INTERRUPT, &_hub_itf.ep_out, &_hub_itf.ep_in), 0);
     drv_len += 2 * sizeof(tusb_desc_endpoint_t);
 
-    // Preparar recepción asíncrona de paquetes OUT (LED de jugador / Rumble)
-    if (p_itf->ep_out != 0) {
-        usbd_edpt_xfer(rhport, p_itf->ep_out, p_itf->ep_out_buf, CFG_TUD_XINPUT_EP_BUFSIZE);
+    if (_hub_itf.ep_out != 0) {
+        usbd_edpt_xfer(rhport, _hub_itf.ep_out, _hub_itf.ep_out_buf, sizeof(_hub_itf.ep_out_buf));
     }
 
     return drv_len;
 }
 
-static bool xinputd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const * request) {
-    (void) rhport;
-    (void) stage;
-    (void) request;
-    return true;
+static bool pico_hub_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const * request) {
+    if (stage != CONTROL_STAGE_SETUP) {
+        return true;
+    }
+
+    if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
+        request->bRequest == TUSB_REQ_GET_DESCRIPTOR) {
+        uint8_t const desc_type = (uint8_t)(request->wValue >> 8);
+        if (desc_type == 0x22) { // HID Report Descriptor
+            uint16_t desc_len = 0;
+            uint8_t const* desc_ptr = tud_pico_get_hid_report_desc(&desc_len);
+            return tud_control_xfer(rhport, request, (void*)(uintptr_t)desc_ptr, desc_len);
+        }
+        return false;
+    }
+
+    if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_CLASS) {
+        switch (request->bRequest) {
+            case 0x01: // HID_REQ_CONTROL_GET_REPORT
+                return tud_control_xfer(rhport, request, _hub_itf.ep_in_buf, sizeof(pico_hub_report64_t));
+            case 0x09: // HID_REQ_CONTROL_SET_REPORT
+            case 0x0A: // HID_REQ_CONTROL_SET_IDLE
+            case 0x0B: // HID_REQ_CONTROL_SET_PROTOCOL
+                return tud_control_status(rhport, request);
+            default:
+                return false;
+        }
+    }
+
+    return false;
 }
 
-static bool xinputd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
-    xinputd_interface_t* p_itf = get_itf_by_ep(ep_addr);
-    TU_VERIFY(p_itf != NULL);
+static bool pico_hub_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
+    if (ep_addr != _hub_itf.ep_in && ep_addr != _hub_itf.ep_out) {
+        return false;
+    }
 
     if (result == XFER_RESULT_SUCCESS) {
         _xinput_host_active  = true;
         _xinput_last_xfer_ms = to_ms_since_boot(get_absolute_time());
     }
 
-    if (ep_addr == p_itf->ep_in) {
-        tud_xinput_n_tx_complete_cb(p_itf->itf_num);
-    } else if (ep_addr == p_itf->ep_out) {
-        // Notificar paquete recibido del Host (por ejemplo comandos de vibración o LED)
-        tud_xinput_n_receive_cb(p_itf->itf_num, p_itf->ep_out_buf, (uint16_t) xferred_bytes);
-
-        // Re-armar el Endpoint OUT para el siguiente paquete
-        usbd_edpt_xfer(rhport, p_itf->ep_out, p_itf->ep_out_buf, CFG_TUD_XINPUT_EP_BUFSIZE);
+    if (ep_addr == _hub_itf.ep_in) {
+        tud_xinput_n_tx_complete_cb(0);
+    } else if (ep_addr == _hub_itf.ep_out) {
+        tud_xinput_n_receive_cb(0, _hub_itf.ep_out_buf, (uint16_t)xferred_bytes);
+        usbd_edpt_xfer(rhport, _hub_itf.ep_out, _hub_itf.ep_out_buf, sizeof(_hub_itf.ep_out_buf));
     }
 
     return true;
@@ -152,17 +158,16 @@ static bool xinputd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t resul
 
 const usbd_class_driver_t tud_xinput_driver = {
 #if CFG_TUSB_DEBUG >= 2
-    .name             = "XINPUT_4P",
+    .name             = "PICO_HUB_4P",
 #endif
-    .init             = xinputd_init,
-    .reset            = xinputd_reset,
-    .open             = xinputd_open,
-    .control_xfer_cb  = xinputd_control_xfer_cb,
-    .xfer_cb          = xinputd_xfer_cb,
+    .init             = pico_hub_init,
+    .reset            = pico_hub_reset,
+    .open             = pico_hub_open,
+    .control_xfer_cb  = pico_hub_control_xfer_cb,
+    .xfer_cb          = pico_hub_xfer_cb,
     .sof              = NULL
 };
 
-// Registrar el driver custom en la pila de aplicación de TinyUSB
 usbd_class_driver_t const* usbd_app_driver_get_cb(uint8_t* driver_count) {
     *driver_count = 1;
     return &tud_xinput_driver;
