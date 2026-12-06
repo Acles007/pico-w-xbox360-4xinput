@@ -4,6 +4,7 @@
 #include <btstack.h>
 #include <btstack_run_loop.h>
 #include <pico/cyw43_arch.h>
+#include <pico/platform.h>
 #include <pico/time.h>
 
 #include "sdkconfig.h"
@@ -89,7 +90,7 @@ static uint8_t classify_bt_controller(const uni_hid_device_t* d) {
     }
 }
 
-static inline int16_t scale_bp32_axis_to_xinput(int32_t v, bool invert) {
+static inline int16_t __not_in_flash_func(scale_bp32_axis_to_xinput)(int32_t v, bool invert) {
     if (v < -512) v = -512;
     if (v >  511) v =  511;
 
@@ -363,8 +364,11 @@ static void bp32_plat_init(int argc, const char** argv) {
 }
 
 static void bp32_plat_on_init_complete(void) {
-    // Mantener políticas GAP predeterminadas de Bluepad32 (no bloquear role switch ni Sniff globalmente
-    // para que clones Nintendo Switch / genéricos conserven 0 ms de latencia como en v0.9)
+    // Mantener políticas GAP Classic predeterminadas de Bluepad32 (no tocar Nintendo Switch / genéricos BR/EDR).
+    // Para mandos BLE (Xbox Series, 8BitDo BLE, HOGP), reducir intervalo de conexión BLE de 10..30 ms (latencia=4)
+    // al mínimo del estándar Bluetooth LE: 7.5..11.25 ms (6..9 * 1.25 ms) con latencia de periférico = 0.
+    gap_set_connection_parameters(0x0030, 0x0030, 0x0006, 0x0009, 0, 0x0190, 0, 0);
+
     g_hci_event_callback.callback = &bt_hci_event_handler;
     hci_add_event_handler(&g_hci_event_callback);
 
@@ -425,6 +429,7 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
 
     // Enviar notificación instantánea de conexión Bluetooth al host Xbox 360 / PC
     g_hub_report_dirty = true;
+    tud_pico_service_usb_nonblocking();
     bp32_xinput_flush_dirty_hub();
 
     // Diferir LED / barra de luz / vibración 180 ms para no saturar clones PS4/PS3 durante setup HID
@@ -439,8 +444,8 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
         g_scan_window_active = false;
         uni_bt_stop_scanning_safe();
     } else {
-        // Mantener búsqueda activa 10 s tras conectar un mando y luego silenciar Inquiry/BLE scan para cero lag
-        schedule_scan_auto_stop(10000);
+        // Mantener búsqueda activa 8 s tras conectar un mando y luego silenciar Inquiry/BLE scan para cero lag
+        schedule_scan_auto_stop(8000);
     }
 
     return UNI_ERROR_SUCCESS;
@@ -463,6 +468,7 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
         update_connected_count();
         reset_slot_idle((uint8_t)slot, false, PICO_BT_KIND_NONE);
         g_hub_report_dirty = true;
+        tud_pico_service_usb_nonblocking();
         bp32_xinput_flush_dirty_hub();
     }
 
@@ -472,7 +478,7 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
     }
 }
 
-static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* ctl) {
+static void __not_in_flash_func(bp32_plat_on_controller_data)(uni_hid_device_t* d, uni_controller_t* ctl) {
     if (!d || !ctl || uni_hid_device_is_virtual_device(d)) {
         return;
     }
@@ -566,7 +572,8 @@ static void bp32_plat_on_controller_data(uni_hid_device_t* d, uni_controller_t* 
         rep.seq = (uint8_t)(g_slot_states[slot].seq + 1u);
         g_slot_states[slot] = rep;
         g_hub_report_dirty  = true;
-        // Empujar trama atómica de 64B de inmediato si el endpoint USB está libre
+        // Drenar eventos USB completados y empujar trama 64B en el mismo microsegundo (cero espera de timer)
+        tud_pico_service_usb_nonblocking();
         bp32_xinput_flush_dirty_hub();
     }
 }
@@ -615,7 +622,7 @@ struct uni_platform* bp32_xinput_get_platform(void) {
     return &plat;
 }
 
-void bp32_xinput_get_hub_report(pico_hub_report64_t* out_report) {
+void __not_in_flash_func(bp32_xinput_get_hub_report)(pico_hub_report64_t* out_report) {
     if (!out_report) {
         return;
     }
@@ -633,7 +640,7 @@ void bp32_xinput_get_hub_report(pico_hub_report64_t* out_report) {
     out_report->connected_mask = mask;
 }
 
-void bp32_xinput_flush_dirty_hub(void) {
+void __not_in_flash_func(bp32_xinput_flush_dirty_hub)(void) {
     if (!g_hub_report_dirty || !tud_pico_hub_ready()) {
         return;
     }
@@ -642,6 +649,10 @@ void bp32_xinput_flush_dirty_hub(void) {
     if (tud_pico_hub_send(&report)) {
         g_hub_report_dirty = false;
     }
+}
+
+bool __not_in_flash_func(bp32_xinput_is_dirty)(void) {
+    return g_hub_report_dirty;
 }
 
 uint8_t bp32_xinput_get_connected_count(void) {
@@ -687,7 +698,7 @@ void bp32_xinput_on_usb_out_packet(const uint8_t* buffer, uint16_t len) {
                 g_last_rumble_weak[slot]   = 0;
                 g_last_rumble_ms[slot]     = now_ms;
                 d->report_parser.play_dual_rumble(d, 0, 0, 0, 0);
-            } else if ((now_ms - g_last_rumble_ms[slot]) >= 60u) {
+            } else if ((now_ms - g_last_rumble_ms[slot]) >= 32u) {
                 g_last_rumble_strong[slot] = strong;
                 g_last_rumble_weak[slot]   = weak;
                 g_last_rumble_ms[slot]     = now_ms;

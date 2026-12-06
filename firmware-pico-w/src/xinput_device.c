@@ -1,5 +1,6 @@
 #include "xinput_device.h"
 #include <string.h>
+#include <pico/platform.h>
 #include <pico/time.h>
 
 typedef struct {
@@ -11,17 +12,29 @@ typedef struct {
 } pico_hub_itf_t;
 
 CFG_TUSB_MEM_SECTION static pico_hub_itf_t _hub_itf;
+static volatile bool     _hub_configured      = false;
 static volatile bool     _xinput_host_active  = false;
 static volatile bool     _usb_bus_enumerated  = false;
+static volatile uint32_t _usb_last_enum_ms    = 0;
 static volatile uint32_t _xinput_last_xfer_ms = 0;
+static volatile bool     _in_tud_task         = false;
 
-bool tud_pico_hub_ready(void) {
-    uint8_t const rhport = 0;
-    uint8_t const ep_in  = _hub_itf.ep_in;
-    return tud_ready() && (ep_in != 0) && !usbd_edpt_busy(rhport, ep_in);
+void __not_in_flash_func(tud_pico_service_usb_nonblocking)(void) {
+    if (_in_tud_task) {
+        return;
+    }
+    _in_tud_task = true;
+    tud_task_ext(0, false);
+    _in_tud_task = false;
 }
 
-bool tud_pico_hub_send(const pico_hub_report64_t* report) {
+bool __not_in_flash_func(tud_pico_hub_ready)(void) {
+    uint8_t const rhport = 0;
+    uint8_t const ep_in  = _hub_itf.ep_in;
+    return _hub_configured && tud_ready() && (ep_in != 0) && !usbd_edpt_busy(rhport, ep_in);
+}
+
+bool __not_in_flash_func(tud_pico_hub_send)(const pico_hub_report64_t* report) {
     if (!report || !tud_pico_hub_ready()) {
         return false;
     }
@@ -33,24 +46,38 @@ bool tud_pico_hub_send(const pico_hub_report64_t* report) {
     return usbd_edpt_xfer(rhport, _hub_itf.ep_in, _hub_itf.ep_in_buf, sizeof(pico_hub_report64_t));
 }
 
+bool tud_pico_hub_configured(void) {
+    return _hub_configured && tud_mounted();
+}
+
 bool tud_xinput_host_active(void) {
     if (!_xinput_host_active) {
         return false;
     }
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-    return (uint32_t)(now_ms - _xinput_last_xfer_ms) < 2500u;
+    return (uint32_t)(now_ms - _xinput_last_xfer_ms) < 8500u;
 }
 
 bool tud_pico_bus_enumerated(void) {
     return _usb_bus_enumerated;
 }
 
-void tud_pico_mark_bus_enumerated(void) {
+uint32_t tud_pico_last_enum_ms(void) {
+    return _usb_last_enum_ms;
+}
+
+void tud_pico_note_bus_enumeration(void) {
     _usb_bus_enumerated = true;
+    _usb_last_enum_ms   = to_ms_since_boot(get_absolute_time());
 }
 
 uint32_t tud_xinput_last_host_activity_ms(void) {
     return _xinput_last_xfer_ms;
+}
+
+void tud_umount_cb(void) {
+    _hub_configured     = false;
+    _xinput_host_active = false;
 }
 
 TU_ATTR_WEAK void tud_xinput_n_tx_complete_cb(uint8_t instance) {
@@ -69,6 +96,7 @@ TU_ATTR_WEAK void tud_xinput_n_receive_cb(uint8_t instance, const uint8_t* buffe
 static void pico_hub_init(void) {
     tu_memclr(&_hub_itf, sizeof(_hub_itf));
     _hub_itf.itf_num     = 0xFF;
+    _hub_configured      = false;
     _xinput_host_active  = false;
     _xinput_last_xfer_ms = 0;
 }
@@ -76,6 +104,7 @@ static void pico_hub_init(void) {
 static void pico_hub_reset(uint8_t rhport) {
     (void) rhport;
     pico_hub_init();
+    _usb_last_enum_ms = to_ms_since_boot(get_absolute_time());
 }
 
 static uint16_t pico_hub_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint16_t max_len) {
@@ -97,6 +126,12 @@ static uint16_t pico_hub_open(uint8_t rhport, tusb_desc_interface_t const * itf_
     TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_INTERRUPT, &_hub_itf.ep_out, &_hub_itf.ep_in), 0);
     drv_len += 2 * sizeof(tusb_desc_endpoint_t);
 
+    uint32_t now_ms      = to_ms_since_boot(get_absolute_time());
+    _hub_configured      = true;
+    _xinput_host_active  = true;
+    _xinput_last_xfer_ms = now_ms;
+    _usb_last_enum_ms    = now_ms;
+
     if (_hub_itf.ep_out != 0) {
         usbd_edpt_xfer(rhport, _hub_itf.ep_out, _hub_itf.ep_out_buf, sizeof(_hub_itf.ep_out_buf));
     }
@@ -108,6 +143,8 @@ static bool pico_hub_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control
     if (stage != CONTROL_STAGE_SETUP) {
         return true;
     }
+
+    _xinput_last_xfer_ms = to_ms_since_boot(get_absolute_time());
 
     if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
         request->bRequest == TUSB_REQ_GET_DESCRIPTOR) {
@@ -136,7 +173,7 @@ static bool pico_hub_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control
     return false;
 }
 
-static bool pico_hub_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
+static bool __not_in_flash_func(pico_hub_xfer_cb)(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
     if (ep_addr != _hub_itf.ep_in && ep_addr != _hub_itf.ep_out) {
         return false;
     }

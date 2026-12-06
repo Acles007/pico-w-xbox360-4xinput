@@ -26,7 +26,7 @@ tusb_desc_device_t const desc_device = {
 };
 
 uint8_t const * tud_descriptor_device_cb(void) {
-    tud_pico_mark_bus_enumerated();
+    tud_pico_note_bus_enumeration();
     return (uint8_t const *) &desc_device;
 }
 
@@ -80,17 +80,18 @@ uint8_t const desc_configuration[] = {
     // HID Descriptor (9 bytes, bDescriptorType = 0x21)
     9, 0x21, U16_TO_U8S_LE(0x0111), 0x00, 0x01, 0x22, U16_TO_U8S_LE(sizeof(desc_hid_report)),
 
-    // Endpoint IN Descriptor (7 bytes) - Interrupt IN 0x81, 64 bytes, 4 ms (250 Hz)
-    7, TUSB_DESC_ENDPOINT, 0x81, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(64), 4,
+    // Endpoint IN Descriptor (7 bytes) - Interrupt IN 0x81, 64 bytes, 1 ms (1000 Hz ultra baja latencia)
+    7, TUSB_DESC_ENDPOINT, 0x81, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(64), 1,
 
-    // Endpoint OUT Descriptor (7 bytes) - Interrupt OUT 0x01, 32 bytes, 8 ms
-    7, TUSB_DESC_ENDPOINT, 0x01, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(32), 8
+    // Endpoint OUT Descriptor (7 bytes) - Interrupt OUT 0x01, 32 bytes, 2 ms (500 Hz feedback LED/Rumble)
+    7, TUSB_DESC_ENDPOINT, 0x01, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(32), 2
 };
 
 _Static_assert(sizeof(desc_configuration) == 41, "El descriptor de configuracion HID Hub debe medir 41 bytes");
 
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index) {
     (void) index;
+    tud_pico_note_bus_enumeration();
     return desc_configuration;
 }
 
@@ -101,7 +102,7 @@ char const* string_desc_arr [] = {
     (const char[]) { 0x09, 0x04 },            // 0: Inglés (0x0409)
     "Bluepad32 / Pico4XInput",                // 1: Manufacturer
     "Pico W 4-Player Bluetooth Hub (Xbox360)", // 2: Product
-    "BP32HUB4P110"                            // 3: Serial
+    "BP32HUB4P120"                            // 3: Serial
 };
 
 static uint16_t _desc_str[32];

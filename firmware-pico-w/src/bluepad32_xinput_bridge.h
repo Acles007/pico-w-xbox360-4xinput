@@ -24,6 +24,7 @@ void bp32_xinput_get_hub_report(pico_hub_report64_t* out_report);
 
 // Envía de inmediato la trama de 64 bytes si hubo cambios pendientes en cualquier mando
 void bp32_xinput_flush_dirty_hub(void);
+bool bp32_xinput_is_dirty(void);
 
 // Devuelve cuántos mandos Bluetooth están conectados (0..4)
 uint8_t bp32_xinput_get_connected_count(void);

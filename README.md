@@ -1,73 +1,67 @@
-# Pico W 4-Player Bluetooth Hub para Xbox 360 (v1.1.0)
+# Pico W 4-Player Bluetooth Hub para Xbox 360 (v1.2.0)
 
-Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB de baja latencia capaz de conectar hasta **4 mandos Bluetooth simultáneos** (Xbox, PlayStation, Nintendo y genéricos) directamente en **Xbox 360** (`ABadAvatar 17559` / RGH / JTAG / Devkit `17489`), conviviendo dinámicamente con mandos originales de Xbox 360 (cableados o inalámbricos RF).
+Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB de **ultra baja latencia (`1000 Hz` / `1 ms`)** capaz de conectar hasta **4 mandos Bluetooth simultáneos** (Xbox, PlayStation, Nintendo y genéricos) directamente en **Xbox 360** (`ABadAvatar 17559` / RGH / JTAG / Devkit `17489`), conviviendo dinámicamente con mandos originales de Xbox 360 (cableados o inalámbricos RF) y **servidores stealth como `xbGuard`**.
 
-> **Estado actual:** Versión **v1.1.0** — Rediseño arquitectónico mayor que reemplaza las 4 interfaces `Wgc` por un **Hub HID atómico de 64 bytes (`VID 0x1209 / PID 0x3604`) + driver directo `HidAddDevice` / `XamUserBindDeviceCallback` / `XInputdReadState`**. Elimina por completo el bloqueo donde `Wgc` ocupaba los 4 puertos y solo funcionaba el Slot 2: ahora **los 4 slots (`P1..P4`) viajan en la misma trama de 64 bytes**, solo ocupan slots en la Xbox 360 cuando un mando Bluetooth está realmente encendido, soportan vibración + LEDs por jugador real y mantienen **cero latencia** en Nintendo, PS3 y PS4.
+> **Estado actual:** Versión **v1.2.0** — Añade **compatibilidad blindada con servidores stealth (`xbGuard`)** sin necesidad de desconectar/reconectar la Pico W (verificación en vivo de enlaces XAM mediante `XamUserLookupDevice`, auto-rearme seguro de endpoints OHCI y máquina de recuperación USB inmune a pausas XOSC/red y reinicios suaves `HalReturnToFirmware`) y **reduce la latencia al mínimo físico**: polling USB a **`1000 Hz` (`1 ms`)**, bucle reactivo por interrupción `__wfe()` (`< 1 µs`), ruta crítica en **SRAM (`0x20000xxx`)**, intervalo **BLE de `7.5 ms`** (`latencia = 0`) y despacho XAM a **`200 Hz`** sin caché obsoleta.
 >
-> **Importante:** Al cambiar el protocolo USB a Hub HID de 64 bytes, es obligatorio actualizar **tanto** el firmware `.uf2` en la Pico W **como** `Pico4XInputPlugin.xex` en la Xbox 360 a **`v1.1.0`**.
+> **Importante:** Actualiza **ambos** archivos (`pico_bluepad32_4xinput.uf2` en la Pico W y `Pico4XInputPlugin.xex` en la Xbox 360) a **`v1.2.0`**.
 
 ---
 
-## Arquitectura del Proyecto (v1.1.0)
+## Arquitectura del Proyecto (v1.2.0)
 
 ```text
-[Mandos Bluetooth (1..4)]             [Raspberry Pi Pico W]                  [Xbox 360 (17559 / 17489)]
- Xbox / PS3 / PS4 / PS5   ──BT──▶  Bluepad32 + BTstack (0 ms lag)  ──USB──▶  HidAddDeviceHook (USBD directo)
- Switch / Wii / Genéricos          Trama HID atómica 64B (EP 0x81)           + XamUserBindDeviceCallback
- LED/RGB + Vibración      ◀──BT──  Comandos 8B (EP OUT 0x01)       ◀──USB──  + XInputdReadState (@486)
+[Mandos Bluetooth (1..4)]             [Raspberry Pi Pico W (SRAM)]            [Xbox 360 + xbGuard (17559 / 17489)]
+ Xbox / PS3 / PS4 / PS5   ──BT──▶  Bluepad32 + BTstack (BLE 7.5ms) ──USB──▶  HidAddDeviceHook (USBD 1000 Hz / 1 ms)
+ Switch / Wii / Genéricos          Bucle IRQ __wfe + Hub 64B 1000Hz          + XamUserBind + XamUserLookupDevice
+ LED/RGB + Vibración 40Hz ◀──BT──  Comandos 8B (EP OUT 0x01, 2ms)  ◀──USB──  + XInputdReadState (@486) sin caché vieja
 ```
 
 ### Estructura del Repositorio
 
 | Carpeta | Contenido |
 | :--- | :--- |
-| `firmware-pico-w/` | Código fuente en C para RP2040 (`Pico SDK` + `Bluepad32` + driver TinyUSB Hub HID 64B) y parches BTstack (`patches/`). |
+| `firmware-pico-w/` | Código fuente en C para RP2040 (`Pico SDK` + `Bluepad32` + driver TinyUSB Hub HID 64B a `1000 Hz` en SRAM) y parches BTstack (`patches/`). |
 | `xbox360-plugin/` | Código fuente en C++ PowerPC del plugin `.xex` para Xbox 360 (`XDK 21256.3` + `Detours` + `xkelib`). |
-| `releases/v1.1.0/` | Plugin `.xex` compilado (`Pico4XInputPlugin.xex`); ambos binarios (`.uf2` y `.xex`) están en **GitHub Releases `v1.1.0`**. |
+| `releases/v1.2.0/` | Plugin `.xex` compilado (`Pico4XInputPlugin.xex`); ambos binarios (`.uf2` y `.xex`) están publicados en **GitHub Releases `v1.2.0`**. |
 
 ---
 
-## Características (v1.1.0)
+## Características (v1.2.0)
 
 ### 1. Firmware Raspberry Pi Pico W (`firmware-pico-w/`)
-- **Protocolo USB Hub HID Atómico de 64 Bytes (`VID 0x1209 / PID 0x3604`):**
-  - Interfaz única USB HID (`bInterfaceClass = 0x03`, `EP IN 0x81` de `64 bytes` a `4 ms` / `250 Hz` + envío inmediato por evento, y `EP OUT 0x01` de `32 bytes`).
-  - Empaqueta el estado completo de los **4 slots (`slots[0..3]`) en una sola transferencia USB**, garantizando comportamiento 100 % idéntico en los Slots 1, 2, 3 y 4 y evitando por completo el driver `Wgc` de Xbox 360.
-- **Soporte Universal Bluetooth con Bluepad32:**
-  - **Xbox:** Xbox One S/X, Xbox Series X|S, Elite Series 2 (Bluetooth Classic y BLE).
-  - **PlayStation:** DualShock 3, DualShock 4, DualSense (PS5), PS Move.
-  - **Nintendo:** Switch Pro Controller, Switch 2, Joy-Con, Wii Remote / Classic / Wii U Pro.
-  - **Genéricos:** 8BitDo, Android HID y gamepads Bluetooth genéricos.
-- **Cero Latencia Multi-Protocolo & Persistencia en Flash:**
-  - Políticas GAP nativas sin bloqueos de *Role Switch* (`0 ms` de lag en Nintendo/genéricos), salida selectiva de *Sniff Mode* exclusiva para PlayStation (PS3/PS4) y apagado automático de *Inquiry/BLE Scan* a los `10 s` de conectar un mando.
-  - Guardado persistente de claves Bluetooth en Flash (`btstack_tlv_flash_bank`) y reconexión USB suave compatible con `ABadAvatar` pre-conectado.
+- **Protocolo USB Hub HID Atómico de 64 Bytes a `1000 Hz` (`VID 0x1209 / PID 0x3604`):**
+  - Interfaz única USB HID (`bInterfaceClass = 0x03`, `EP IN 0x81` de `64 bytes` a **`1 ms` / `1000 Hz`** + empuje en el mismo microsegundo del paquete Bluetooth, y `EP OUT 0x01` de `32 bytes` a **`2 ms` / `500 Hz`**).
+  - Empaqueta los **4 slots (`slots[0..3]`) en una sola transferencia atómica**, garantizando simetría total entre `P1..P4` y evitando por completo el driver `Wgc` de Xbox 360.
+- **Ejecución en SRAM + Bucle por Interrupción `__wfe()` + Cero Bloqueo UART:**
+  - Ruta crítica de mapeo y USB residente en **SRAM interna (`0x20000xxx`)** sin esperas de caché QSPI XIP, despertando en `< 1 µs` tras cada interrupción USB/BT y sin `stdio_uart` bloqueante.
+- **Latencia Mínima Multi-Protocolo & Persistencia en Flash:**
+  - **Bluetooth Classic (`BR/EDR`):** Políticas nativas sin bloqueos de *Role Switch* (`0 ms` de lag en Nintendo/genéricos), salida selectiva de *Sniff Mode* para PlayStation (PS3/PS4) y apagado automático de *Inquiry/BLE Scan* a los `8 s` de conectar un mando.
+  - **Bluetooth Low Energy (`BLE`):** Intervalo de conexión reducido de `10..30 ms` (`latencia=4`) a **`7.5..11.25 ms` (`latencia=0`)** para mandos Xbox Series / BLE.
+  - **Recuperación USB blindada para `ABadAvatar` y `xbGuard`:** Distingue estado configurado vs. no configurado, tolera pausas largas de red/XOSC de `xbGuard` sin autodesconectarse y ejecuta reconexiones limpias de `650..750 ms` tras reinicios suaves (`HalReturnToFirmware`).
 
 ### 2. Plugin para Xbox 360 (`xbox360-plugin/`)
-- **Driver USB HID Directo (`HidAddDeviceHook` / `HidRemoveDeviceHook`):**
-  - Captura exclusivamente `VID 0x1209 / PID 0x3604` sin tocar teclados USB ni unidades `Usb:` de `ABadAvatar`, y mantiene `UsbdSecPatch` activo para mandos cableados de terceros.
-- **Asignación Dinámica de Slots en XAM (`0..4` bajo demanda):**
-  - Solo vincula en `XAM` (`XamUserBindDeviceCallback` `0x816D9060` en Retail `17559` / `0x817A34B8` en Devkit `17489`, contextos `0x10000005..0x10000008`) los mandos Bluetooth que realmente están encendidos, liberando el slot y el cuadrante del Ring of Light en cuanto se apagan.
-  - Convive dinámicamente con mandos Xbox 360 originales cableados o inalámbricos RF (ej. 1 mando 360 en `P1` + hasta 3 mandos Bluetooth en `P2..P4`, o 4 mandos Bluetooth en `P1..P4`).
-  - Hooks completos en `xboxkrnl.exe!XInputdReadState (@486)`, `XamInputGetCapabilitiesEx (@685)`, `XamInputGetState (@401)`, `XamInputSetState (@402)` (con reenvío de vibración y LED de jugador real hacia la Pico W) y botón Home/Guía (`XamInputSendXenonButtonPress`).
+- **Driver USB HID Directo + Autodiagnóstico para `xbGuard`:**
+  - Captura exclusivamente `VID 0x1209 / PID 0x3604` sin desmontar unidades `Usb:` de `ABadAvatar`, con pool estático de `8` extensiones USBD y re-arme automático si una llamada al hipervisor (`XeKeysExecute`) interrumpe temporalmente `UsbdQueueAsyncTransfer`.
+  - Verifica cada `80 ms` mediante **`XamUserLookupDevice` (`xam.xex @521`)** que `XAM` mantenga activos los enlaces virtuales (`0x10000005..0x10000008`), re-enlazándolos automáticamente si `xbGuard` o el inicio de sesión refrescan la tabla de jugadores.
+- **Asignación Dinámica de Slots (`0..4` bajo demanda) y Cero Caché Obsoleta:**
+  - Ocupa `0` slots cuando no hay mandos Bluetooth encendidos y convive con 1–3 mandos originales de Xbox 360 (cableados o RF).
+  - Hilo de sistema a **`200 Hz` (`5 ms`)** y actualización continua de `pdwPacketNumber` en `XInputdReadState (@486)` para evitar estados congelados tras abrir/cerrar menús stealth.
 
 ---
 
-## Instalación Rápida (Binarios `v1.1.0`)
+## Instalación Rápida (Binarios `v1.2.0`)
 
 1. **Flashear la Raspberry Pi Pico W:**
    - Conecta la Pico W al PC manteniendo presionado **BOOTSEL**.
-   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v1.1.0`)** y cópialo a la unidad `RPI-RP2`.
-2. **Actualizar el Plugin en Xbox 360 (`ABadAvatar` / RGH / DashLaunch):**
-   - Copia `Pico4XInputPlugin.xex` (`v1.1.0`) a tu USB o disco duro (`Usb:\` o `Hdd:\`) reemplazando cualquier versión anterior.
-   - Verifica en tu `launch.ini`:
-     ```ini
-     [Plugins]
-     plugin1 = Usb:\Pico4XInputPlugin.xex
-     ```
-   - Al iniciar verás en pantalla **`Pico4XInputPlugin v1.1.0 activo`** y **`Pico W: Hub 4 jugadores listo`**.
+   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v1.2.0`)** y cópialo a la unidad `RPI-RP2`.
+2. **Actualizar el Plugin en Xbox 360 (`ABadAvatar` / RGH / DashLaunch / `xbGuard`):**
+   - Copia `Pico4XInputPlugin.xex` (`v1.2.0`) a tu USB o disco duro (`Usb:\` o `Hdd:\`) reemplazando la versión anterior.
+   - Configúralo en `launch.ini` junto a tus demás plugins (por ejemplo, `plugin2 = Hdd:\xbGuard.xex` y `plugin3 = Hdd:\Pico4XInputPlugin.xex` o `Usb:\Pico4XInputPlugin.xex`).
+   - Al iniciar verás en pantalla **`Pico4XInputPlugin v1.2.0 activo`** y **`Pico W: Hub 4 jugadores listo`**.
 3. **Emparejar Mandos Bluetooth:**
-   - Pon tus mandos Bluetooth en modo emparejamiento; cada mando encendido tomará automáticamente el siguiente jugador libre en Xbox 360 (`P1` a `P4`).
-   - Si ya llevas más de `10 s` jugando y deseas vincular un mando **nuevo**, mantén presionado **`Back/Select + Start`** durante `~1 s` para abrir `30 s` de búsqueda (los mandos ya guardados se reconectan en cualquier momento presionando su botón `Home`/`PS`).
+   - Enciende tus mandos Bluetooth; cada mando conectado tomará automáticamente el siguiente jugador libre en Xbox 360 (`P1` a `P4`).
+   - Si llevas más de `8 s` jugando y deseas vincular un mando **nuevo**, mantén presionado **`Back/Select + Start`** durante `~1 s` para abrir `30 s` de búsqueda.
 
 ---
 

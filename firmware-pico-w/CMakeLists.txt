@@ -55,9 +55,9 @@ target_link_libraries(pico_bluepad32_4xinput PUBLIC
     tinyusb_device
 )
 
-# Desactivar stdio por USB para reservar todo el controlador USB a las 4 interfaces XInput
+# Desactivar stdio por USB y UART bloqueante (cero latencia de impresión a 115200 baudios)
 pico_enable_stdio_usb(pico_bluepad32_4xinput 0)
-pico_enable_stdio_uart(pico_bluepad32_4xinput 1)
+pico_enable_stdio_uart(pico_bluepad32_4xinput 0)
 
 # Generar binarios .uf2, .bin, .hex, .map
 pico_add_extra_outputs(pico_bluepad32_4xinput)

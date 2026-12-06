@@ -17,7 +17,7 @@ extern "C" {
 // Identificadores USB dedicados para el Hub 4P (clase HID 0x03 para evitar Wgc en Xbox 360)
 #define PICO_HUB_USB_VID                0x1209
 #define PICO_HUB_USB_PID                0x3604
-#define PICO_HUB_USB_BCD                0x0105
+#define PICO_HUB_USB_BCD                0x0120
 
 #define PICO_HUB_MAGIC0                 0xB3
 #define PICO_HUB_MAGIC1                 0x34 // '4'
@@ -86,12 +86,15 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(pico_hub_out_cmd8_t) == 8, "pico_hub_out_cmd8_t debe medir 8 bytes");
 
-// API Pública del Driver USB Hub 4P
+// API Pública del Driver USB Hub 4P (1000 Hz / 1 ms)
 bool     tud_pico_hub_ready(void);
 bool     tud_pico_hub_send(const pico_hub_report64_t* report);
+bool     tud_pico_hub_configured(void);
 bool     tud_xinput_host_active(void);
 bool     tud_pico_bus_enumerated(void);
-void     tud_pico_mark_bus_enumerated(void);
+uint32_t tud_pico_last_enum_ms(void);
+void     tud_pico_note_bus_enumeration(void);
+void     tud_pico_service_usb_nonblocking(void);
 uint32_t tud_xinput_last_host_activity_ms(void);
 uint8_t const* tud_pico_get_hid_report_desc(uint16_t* out_len);
 

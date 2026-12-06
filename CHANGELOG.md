@@ -2,6 +2,24 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.2.0] - 2026-12-05
+
+### Corregido (Compatibilidad Total con Servidores Stealth como `xbGuard` sin Desenchufar Pico W) + Latencia Ultra-Mínima (`1000 Hz`)
+- **Eliminado el bloqueo intermitente de mandos al usar `xbGuard` u otros servidores stealth (`main.c`, `xinput_device.c`, `UsbdSecPatchPlugin.cpp`):**
+  - **Causa 1 resuelta (Auto-desconexión USB prematura durante pausas/autenticación/reinicios suaves de `xbGuard`):**
+    - En `v1.1.0`, si `xbGuard` pausaba el bus/DPC más de `2.5 s` durante autenticación XOSC/KV/inicio de sesión o hacía un reinicio suave (`HalReturnToFirmware`, donde los `5V` USB no se apagan), la Pico W ejecutaba un pulso `tud_disconnect()` de apenas `150 ms` o interrumpía la enumeración en curso, dejando el endpoint OHCI en estado detenido (`ED_HALTED`) hasta desenchufar físicamente la Pico W.
+    - Ahora `xinput_device.c` distingue explícitamente el estado configurado (`SET_CONFIGURATION(1)` recibido en `pico_hub_open()`) frente al no configurado, registra la marca de tiempo exacta de enumeración (`tud_pico_last_enum_ms()`) para **no interrumpir jamás una enumeración activa**, tolera pausas de hasta `9 s` una vez configurado, elimina el tope rígido de `30` reintentos tras reinicios suaves y utiliza pulsos limpios de **`650..750 ms`** equivalentes a un reconectado físico real en el Root Hub OHCI.
+  - **Causa 2 resuelta (Pérdida o reasignación de enlaces virtuales en `XAM` tras carga de `xbGuard` / HUD):**
+    - `UsbdSecPatchPlugin.cpp` ahora importa `XamUserLookupDevice` (`xam.xex @521`) y audita en vivo cada `80 ms` que los contextos virtuales (`0x10000005..0x10000008`) sigan enlazados en la tabla interna de `XAM` (con respaldo por `lastKernelReadTick` / `g_LastXamInputPollTick`). Si `xbGuard` o un cambio de perfil limpia el enlace, el plugin lo **re-enlaza automáticamente en milisegundos** sin necesidad de desconectar la Pico W.
+  - **Causa 3 resuelta (Restauración de `savedEndpoint`, pool USBD de 8 entradas y caché `XAM`):**
+    - Corregida la restauración `ext->interruptTrb.savedEndpoint = ext->interruptTrb.endpoint` en `OnPicoInterruptInComplete`, añadido re-arme seguro cuando `UsbdQueueAsyncTransfer` devuelve error temporal (`!inTransferArmed`), ampliado `g_PicoExtPool` a `8` entradas e incrementado `pdwPacketNumber` en cada lectura de `XInputdReadStateHook` para impedir que `XAM` retenga un `XINPUT_GAMEPAD` en cero tras cerrar menús superpuestos de `xbGuard`.
+- **Latencia reducida al mínimo físico (`1000 Hz` USB + SRAM + `__wfe` + BLE `7.5 ms`):**
+  - **USB Interrupt IN a `1000 Hz` (`bInterval = 1 ms`) y OUT a `500 Hz` (`2 ms`):** Reduce la espera de bus OHCI de `0..4 ms` a **`0..1 ms`** (`usb_descriptors.c`).
+  - **Bucle reactivo por interrupción `__wfe()` (`< 1 µs`) y drenado inmediato:** `main.c` despierta al instante tras cada IRQ de hardware USB/BT bajo `async_context_acquire_lock_blocking`, y `bp32_plat_on_controller_data` drena eventos USB antes de enviar la trama de `64 bytes` en el mismo microsegundo en que llega el paquete Bluetooth.
+  - **Ruta crítica en SRAM (`0x20000xxx`) y cero bloqueo UART:** Funciones críticas (`bp32_plat_on_controller_data`, `bp32_xinput_flush_dirty_hub`, `tud_pico_hub_send`, `tud_pico_service_usb_nonblocking`) fijadas en SRAM interna sin fallos de caché XIP Flash, y desactivado `stdio_uart` a `115200` baudios para eliminar bloqueos de `7..15 ms`.
+  - **BLE a `7.5..11.25 ms` con latencia de periférico `0`:** `gap_set_connection_parameters` optimizado para mandos BLE (Xbox Series, 8BitDo BLE, HOGP) sin tocar las políticas Classic BR/EDR de Nintendo, PS3 ni PS4.
+  - **Hilo de sistema Xbox 360 a `200 Hz` (`5 ms`, `THREAD_PRIORITY_ABOVE_NORMAL`):** Reduce la latencia de enlace inicial y vibración a `<= 5 ms` (`40 Hz` de tasa de actualización háptica).
+
 ## [v1.1.0] - 2026-12-03
 
 ### Rediseño Arquitectónico Mayor (Solución Definitiva a Slots 1..4 en Xbox 360 + Coexistencia Dinámica)
