@@ -29,6 +29,9 @@ bool bp32_xinput_is_dirty(void);
 // Devuelve cuántos mandos Bluetooth están conectados (0..4)
 uint8_t bp32_xinput_get_connected_count(void);
 
+// Obtiene la dirección MAC Bluetooth local de 6 bytes de la Pico W (para vincular mandos PS3 por USB)
+bool bp32_xinput_get_local_bdaddr(uint8_t out_mac[6]);
+
 // Procesa comandos OUT de 8 bytes desde Xbox 360 (LED de jugador real asignado por XAM o Rumble)
 void bp32_xinput_on_usb_out_packet(const uint8_t* buffer, uint16_t len);
 

@@ -1,14 +1,14 @@
-# Pico W 4-Player Bluetooth Hub para Xbox 360 (v1.2.0)
+# Pico W 4-Player Bluetooth Hub para Xbox 360 (v1.2.1)
 
 Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB de **ultra baja latencia (`1000 Hz` / `1 ms`)** capaz de conectar hasta **4 mandos Bluetooth simultáneos** (Xbox, PlayStation, Nintendo y genéricos) directamente en **Xbox 360** (`ABadAvatar 17559` / RGH / JTAG / Devkit `17489`), conviviendo dinámicamente con mandos originales de Xbox 360 (cableados o inalámbricos RF) y **servidores stealth como `xbGuard`**.
 
-> **Estado actual:** Versión **v1.2.0** — Añade **compatibilidad blindada con servidores stealth (`xbGuard`)** sin necesidad de desconectar/reconectar la Pico W (verificación en vivo de enlaces XAM mediante `XamUserLookupDevice`, auto-rearme seguro de endpoints OHCI y máquina de recuperación USB inmune a pausas XOSC/red y reinicios suaves `HalReturnToFirmware`) y **reduce la latencia al mínimo físico**: polling USB a **`1000 Hz` (`1 ms`)**, bucle reactivo por interrupción `__wfe()` (`< 1 µs`), ruta crítica en **SRAM (`0x20000xxx`)**, intervalo **BLE de `7.5 ms`** (`latencia = 0`) y despacho XAM a **`200 Hz`** sin caché obsoleta.
+> **Estado actual:** Versión **v1.2.1** — Corrige por completo el **emparejamiento de mandos nuevos**, el **re-emparejamiento de mandos que se usaron en otro dispositivo** (purgado automático de *Link Keys* / *LTK* caducas) y añade **soporte integral + vinculación automática por cable USB en la propia Xbox 360 para mandos PS3 y clones PS3** (`Feature Report 0x03F5` sin necesitar PC), conservando la compatibilidad blindada con **`xbGuard`** y la latencia mínima a **`1000 Hz` (`1 ms`)** en SRAM.
 >
-> **Importante:** Actualiza **ambos** archivos (`pico_bluepad32_4xinput.uf2` en la Pico W y `Pico4XInputPlugin.xex` en la Xbox 360) a **`v1.2.0`**.
+> **Importante:** Actualiza **ambos** archivos (`pico_bluepad32_4xinput.uf2` en la Pico W y `Pico4XInputPlugin.xex` en la Xbox 360) a **`v1.2.1`**.
 
 ---
 
-## Arquitectura del Proyecto (v1.2.0)
+## Arquitectura del Proyecto (v1.2.1)
 
 ```text
 [Mandos Bluetooth (1..4)]             [Raspberry Pi Pico W (SRAM)]            [Xbox 360 + xbGuard (17559 / 17489)]
@@ -23,11 +23,11 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB de **ultra baj
 | :--- | :--- |
 | `firmware-pico-w/` | Código fuente en C para RP2040 (`Pico SDK` + `Bluepad32` + driver TinyUSB Hub HID 64B a `1000 Hz` en SRAM) y parches BTstack (`patches/`). |
 | `xbox360-plugin/` | Código fuente en C++ PowerPC del plugin `.xex` para Xbox 360 (`XDK 21256.3` + `Detours` + `xkelib`). |
-| `releases/v1.2.0/` | Plugin `.xex` compilado (`Pico4XInputPlugin.xex`); ambos binarios (`.uf2` y `.xex`) están publicados en **GitHub Releases `v1.2.0`**. |
+| `releases/v1.2.1/` | Plugin `.xex` compilado (`Pico4XInputPlugin.xex`); ambos binarios (`.uf2` y `.xex`) están publicados en **GitHub Releases `v1.2.1`**. |
 
 ---
 
-## Características (v1.2.0)
+## Características (v1.2.1)
 
 ### 1. Firmware Raspberry Pi Pico W (`firmware-pico-w/`)
 - **Protocolo USB Hub HID Atómico de 64 Bytes a `1000 Hz` (`VID 0x1209 / PID 0x3604`):**
@@ -50,18 +50,18 @@ Convierte una **Raspberry Pi Pico W (RP2040)** en un receptor USB de **ultra baj
 
 ---
 
-## Instalación Rápida (Binarios `v1.2.0`)
+## Instalación Rápida (Binarios `v1.2.1`)
 
 1. **Flashear la Raspberry Pi Pico W:**
    - Conecta la Pico W al PC manteniendo presionado **BOOTSEL**.
-   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v1.2.0`)** y cópialo a la unidad `RPI-RP2`.
+   - Descarga `pico_bluepad32_4xinput.uf2` desde **GitHub Releases (`v1.2.1`)** y cópialo a la unidad `RPI-RP2`.
 2. **Actualizar el Plugin en Xbox 360 (`ABadAvatar` / RGH / DashLaunch / `xbGuard`):**
-   - Copia `Pico4XInputPlugin.xex` (`v1.2.0`) a tu USB o disco duro (`Usb:\` o `Hdd:\`) reemplazando la versión anterior.
+   - Copia `Pico4XInputPlugin.xex` (`v1.2.1`) a tu USB o disco duro (`Usb:\` o `Hdd:\`) reemplazando la versión anterior.
    - Configúralo en `launch.ini` junto a tus demás plugins (por ejemplo, `plugin2 = Hdd:\xbGuard.xex` y `plugin3 = Hdd:\Pico4XInputPlugin.xex` o `Usb:\Pico4XInputPlugin.xex`).
-   - Al iniciar verás en pantalla **`Pico4XInputPlugin v1.2.0 activo`** y **`Pico W: Hub 4 jugadores listo`**.
-3. **Emparejar Mandos Bluetooth:**
-   - Enciende tus mandos Bluetooth; cada mando conectado tomará automáticamente el siguiente jugador libre en Xbox 360 (`P1` a `P4`).
-   - Si llevas más de `8 s` jugando y deseas vincular un mando **nuevo**, mantén presionado **`Back/Select + Start`** durante `~1 s` para abrir `30 s` de búsqueda.
+   - Al iniciar verás en pantalla **`Pico4XInputPlugin v1.2.1 activo`** y **`Pico W: Hub 4 jugadores listo`**.
+3. **Emparejar Mandos Bluetooth (Nuevos, Re-vinculados y PS3 Clones):**
+   - **Mandos PS4, PS5, Switch, Nintendo, Xbox, 8BitDo y genéricos:** Pon el mando en modo emparejamiento (incluso si antes estuvo vinculado y lo usaste en otro equipo; la Pico W limpia la clave vieja automáticamente). Tienes `60 s` tras encender cada mando para vincular más mandos, o mantén **`Back/Select + Start`** por `~1 s` para reabrir `60 s` de búsqueda.
+   - **Mandos PS3 originales y clones PS3:** Con la Pico W conectada a la Xbox 360, conecta tu mando de PS3 por **cable USB** a otro puerto USB de la Xbox 360 durante `~2 segundos`. Verás el aviso **`Mando PS3 vinculado! Desconecta cable y pulsa PS`**; desconecta el cable USB, presiona el botón **PS** y se conectará de forma inalámbrica a la Pico W (si tu clon PS3 también tiene modo Bluetooth directo con `Select/Share + PS`, también es aceptado automáticamente).
 
 ---
 

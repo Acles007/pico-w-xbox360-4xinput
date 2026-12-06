@@ -2,6 +2,21 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.2.1] - 2026-12-05
+
+### Corregido (Emparejamiento de Mandos Nuevos, Mandos Usados en Otro Dispositivo y Mandos PS3 / Clones PS3)
+- **Vinculación automática por cable USB de mandos PS3 y clones PS3 directamente en Xbox 360 (`UsbdSecPatchPlugin.cpp`, `bluepad32_xinput_bridge.c`, `usb_descriptors.c`):**
+  - La Pico W transmite su dirección MAC Bluetooth local de `6 bytes` verificada por XOR hacia la Xbox 360 (y la expone también en su número de serie USB `BP32-XX:XX:XX:XX:XX:XX` al conectarla en PC).
+  - Al conectar cualquier mando **PS3 original o clon PS3 (`VID 0x054C / PID 0x0268` o `0x042F`) por cable USB a cualquier puerto de la Xbox 360**, `HidAddDeviceHook` despierta el chip (`GET_REPORT 0x03F2`), graba automáticamente la MAC Bluetooth de la Pico W mediante `SET_REPORT Feature 0x03F5` (`sixpair`) y muestra en pantalla **`Mando PS3 vinculado! Desconecta cable y pulsa PS`** sin necesitar PC ni herramientas externas.
+- **Soporte Bluetooth completo para clones PS3 (`l2cap.c`, `uni_bt_bredr.c`, `uni_hid_parser_ds3.c`):**
+  - En `l2cap.c`, las conexiones entrantes `PSM_HID_CONTROL (0x0011)` y `PSM_HID_INTERRUPT (0x0013)` sin *Link Key* previa (`!gap_bonded`) ya no son desconectadas por `hci_disconnect_security_block` cuando un chip clon PS3 moderno anuncia soporte SSP en LMP, aceptándose en `LEVEL_0` mientras que los mandos ya vinculados (`gap_bonded`: PS4, Switch, Xbox) conservan cifrado `LEVEL_2`.
+  - Para clones PS3 que sí entran en modo *Inquiry* Bluetooth (`PLAYSTATION(R)3*`, `Sony PLAYSTATION(R)3*`, `PS3 Controller`, `P3 Controller`, `SIXAXIS`), `uni_bt_bredr.c` abre los canales L2CAP salientes en `LEVEL_0` y amplía a `350 ms` el margen inicial tras el comando Sixaxis `0xF4`.
+- **Re-emparejamiento limpio de mandos que se usaron en otro dispositivo (`bluepad32_xinput_bridge.c`, `uni_bt_le.c`):**
+  - Eliminada la petición prematura de `gap_request_security_level(..., LEVEL_2)` en conexiones salientes (Name Request / SDP) que hacía fallar con `PIN_OR_KEY_MISSING (0x06)` a mandos previamente vinculados y llevados a otro equipo antes de poder borrar su clave antigua.
+  - Purgado automático en Flash (`gap_drop_link_key_for_bd_addr` / `gap_delete_bonding`) cuando un mando transmite en modo emparejamiento *Inquiry* sin sesión activa o cuando falla `HCI_EVENT_AUTHENTICATION_COMPLETE_EVENT`, `HCI_EVENT_SIMPLE_PAIRING_COMPLETE` o `SM_EVENT_PAIRING_COMPLETE`.
+- **Estabilidad de vinculación de mandos nuevos + `1000 Hz` nativo (`main.c`, `bluepad32_xinput_bridge.c`):**
+  - Restaurado `btstack_run_loop_execute()` nativo con timer exacto de `1 ms` (`btstack_run_loop_set_timer(ts, 0)` -> `+1 ms` = `1000 Hz`) y parámetros nativos de radio BLE/Classic en CYW43439, eliminando la contención durante el cálculo criptográfico ECC y escritura Flash TLV al emparejar mandos nuevos, y ampliando la ventana de emparejamiento a **`60 s`**.
+
 ## [v1.2.0] - 2026-12-05
 
 ### Corregido (Compatibilidad Total con Servidores Stealth como `xbGuard` sin Desenchufar Pico W) + Latencia Ultra-Mínima (`1000 Hz`)

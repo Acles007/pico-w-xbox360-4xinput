@@ -40,6 +40,20 @@ static btstack_packet_callback_registration_t g_hci_event_callback;
 static hci_con_handle_t       g_pending_policy_handles[CFG_TUD_XINPUT];
 static uint8_t                g_pending_policy_count = 0;
 
+// Seguimiento de enlaces ACL activos para purgar Link Keys obsoletas de mandos usados en otro dispositivo
+#define MAX_TRACKED_ACL_CONNS 8
+typedef struct {
+    bool             in_use;
+    bool             incoming;
+    hci_con_handle_t handle;
+    bd_addr_t        addr;
+} tracked_acl_conn_t;
+
+static tracked_acl_conn_t     g_acl_conns[MAX_TRACKED_ACL_CONNS];
+static uint8_t                g_local_bt_mac[6]      = {};
+static volatile bool          g_local_bt_mac_valid   = false;
+static uint8_t                g_mac_frame_part       = 0;
+
 // Colores RGB por jugador para mandos con barra de luz (PS4 DualShock 4, PS5 DualSense, etc.)
 static const uint8_t kPlayerLightbarColors[CFG_TUD_XINPUT][3] = {
     { 0x00, 0xCC, 0x20 }, // Player 1: Verde Xbox
@@ -199,6 +213,92 @@ static void enqueue_disable_sniff_policy(hci_con_handle_t handle) {
     flush_pending_link_policy();
 }
 
+static void open_pairing_scan_window(uint32_t duration_ms);
+
+static bool is_acl_addr_active(const bd_addr_t addr) {
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (g_acl_conns[i].in_use && bd_addr_cmp(g_acl_conns[i].addr, addr) == 0) {
+            return true;
+        }
+    }
+    for (uint8_t i = 0; i < CFG_TUD_XINPUT; i++) {
+        if (g_slot_devices[i] && bd_addr_cmp(g_slot_devices[i]->conn.btaddr, addr) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void record_acl_incoming_request(const bd_addr_t addr) {
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (g_acl_conns[i].in_use && bd_addr_cmp(g_acl_conns[i].addr, addr) == 0) {
+            g_acl_conns[i].incoming = true;
+            return;
+        }
+    }
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (!g_acl_conns[i].in_use) {
+            g_acl_conns[i].in_use   = true;
+            g_acl_conns[i].incoming = true;
+            g_acl_conns[i].handle   = UNI_BT_CONN_HANDLE_INVALID;
+            bd_addr_copy(g_acl_conns[i].addr, addr);
+            return;
+        }
+    }
+}
+
+static bool record_acl_connected(hci_con_handle_t handle, const bd_addr_t addr) {
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (g_acl_conns[i].in_use && bd_addr_cmp(g_acl_conns[i].addr, addr) == 0) {
+            g_acl_conns[i].handle = handle;
+            return g_acl_conns[i].incoming;
+        }
+    }
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (!g_acl_conns[i].in_use) {
+            g_acl_conns[i].in_use   = true;
+            g_acl_conns[i].incoming = false;
+            g_acl_conns[i].handle   = handle;
+            bd_addr_copy(g_acl_conns[i].addr, addr);
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool lookup_acl_addr_by_handle(hci_con_handle_t handle, bd_addr_t out_addr) {
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (g_acl_conns[i].in_use && g_acl_conns[i].handle == handle) {
+            bd_addr_copy(out_addr, g_acl_conns[i].addr);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void remove_acl_by_handle(hci_con_handle_t handle) {
+    for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+        if (g_acl_conns[i].in_use && g_acl_conns[i].handle == handle) {
+            g_acl_conns[i].in_use   = false;
+            g_acl_conns[i].incoming = false;
+            g_acl_conns[i].handle   = UNI_BT_CONN_HANDLE_INVALID;
+        }
+    }
+}
+
+static void drop_stale_classic_key_on_inquiry(const bd_addr_t addr) {
+    // Si un mando está respondiendo activamente a Inquiry (modo emparejamiento / sync) y no está conectado,
+    // cualquier Link Key previa en Flash corresponde a un vínculo antiguo (ej. el mando se usó en otro dispositivo).
+    if (is_acl_addr_active(addr)) {
+        return;
+    }
+    link_key_t old_key;
+    link_key_type_t old_type;
+    if (gap_get_link_key_for_bd_addr((uint8_t*)addr, old_key, &old_type)) {
+        gap_drop_link_key_for_bd_addr((uint8_t*)addr);
+    }
+}
+
 static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
     ARG_UNUSED(channel);
     if (packet_type != HCI_EVENT_PACKET || !packet || size < 2) {
@@ -210,7 +310,44 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
         case HCI_EVENT_COMMAND_COMPLETE:
         case HCI_EVENT_COMMAND_STATUS:
             flush_pending_link_policy();
+            if (!g_local_bt_mac_valid) {
+                bd_addr_t local_addr;
+                gap_local_bd_addr(local_addr);
+                if (!btstack_is_null(local_addr, 6)) {
+                    memcpy(g_local_bt_mac, local_addr, 6);
+                    g_local_bt_mac_valid = true;
+                    g_hub_report_dirty   = true;
+                }
+            }
             break;
+
+        case GAP_EVENT_INQUIRY_RESULT: {
+            if (size < 8u) break;
+            bd_addr_t addr;
+            gap_event_inquiry_result_get_bd_addr(packet, addr);
+            drop_stale_classic_key_on_inquiry(addr);
+            break;
+        }
+
+        case HCI_EVENT_INQUIRY_RESULT:
+        case HCI_EVENT_INQUIRY_RESULT_WITH_RSSI:
+        case HCI_EVENT_EXTENDED_INQUIRY_RESPONSE: {
+            if (size < 9u) break;
+            bd_addr_t addr;
+            reverse_bytes(&packet[3], addr, 6);
+            drop_stale_classic_key_on_inquiry(addr);
+            break;
+        }
+
+        case HCI_EVENT_CONNECTION_REQUEST: {
+            if (size < 12u) break;
+            if (hci_event_connection_request_get_link_type(packet) == HCI_LINK_TYPE_ACL) {
+                bd_addr_t addr;
+                hci_event_connection_request_get_bd_addr(packet, addr);
+                record_acl_incoming_request(addr);
+            }
+            break;
+        }
 
         case HCI_EVENT_LINK_KEY_NOTIFICATION: {
             if (size < 25u) break;
@@ -238,19 +375,67 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
 
         case HCI_EVENT_CONNECTION_COMPLETE: {
             if (size < 13u) break;
-            if (hci_event_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) break;
             if (hci_event_connection_complete_get_link_type(packet) != HCI_LINK_TYPE_ACL) break;
 
-            hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
             bd_addr_t addr;
             hci_event_connection_complete_get_bd_addr(packet, addr);
+            if (hci_event_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
+                for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
+                    if (g_acl_conns[i].in_use && bd_addr_cmp(g_acl_conns[i].addr, addr) == 0) {
+                        g_acl_conns[i].in_use = false;
+                    }
+                }
+                break;
+            }
 
-            // Solo iniciar cifrado inmediato si ya hay Link Key guardada; no forzar cambios de rol ni sniff
-            // durante la negociación inicial para preservar compatibilidad y cero latencia en Nintendo/Switch
-            link_key_t stored_key;
-            link_key_type_t stored_type;
-            if (gap_get_link_key_for_bd_addr(addr, stored_key, &stored_type) && !gap_authenticated(handle)) {
-                gap_request_security_level(handle, LEVEL_2);
+            hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
+            bool is_incoming = record_acl_connected(handle, addr);
+
+            // Solicitar cifrado anticipado ÚNICAMENTE en reconexiones entrantes que ya tienen Link Key guardada;
+            // nunca en conexiones salientes (Name Request / SDP) para no abortar mandos re-emparejados desde otro equipo.
+            if (is_incoming) {
+                link_key_t stored_key;
+                link_key_type_t stored_type;
+                if (gap_get_link_key_for_bd_addr(addr, stored_key, &stored_type) && !gap_authenticated(handle)) {
+                    gap_request_security_level(handle, LEVEL_2);
+                }
+            }
+            break;
+        }
+
+        case HCI_EVENT_AUTHENTICATION_COMPLETE_EVENT: {
+            if (size < 5u) break;
+            uint8_t status = hci_event_authentication_complete_get_status(packet);
+            if (status != ERROR_CODE_SUCCESS) {
+                hci_con_handle_t handle = hci_event_authentication_complete_get_connection_handle(packet);
+                bd_addr_t addr;
+                if (lookup_acl_addr_by_handle(handle, addr)) {
+                    gap_drop_link_key_for_bd_addr(addr);
+                    if (g_connected_count < CFG_TUD_XINPUT) {
+                        open_pairing_scan_window(60000);
+                    }
+                }
+            }
+            break;
+        }
+
+        case HCI_EVENT_SIMPLE_PAIRING_COMPLETE: {
+            if (size < 9u) break;
+            if (hci_event_simple_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
+                bd_addr_t addr;
+                hci_event_simple_pairing_complete_get_bd_addr(packet, addr);
+                gap_drop_link_key_for_bd_addr(addr);
+                if (g_connected_count < CFG_TUD_XINPUT) {
+                    open_pairing_scan_window(60000);
+                }
+            }
+            break;
+        }
+
+        case HCI_EVENT_DISCONNECTION_COMPLETE: {
+            if (size < 5u) break;
+            if (hci_event_disconnection_complete_get_status(packet) == ERROR_CODE_SUCCESS) {
+                remove_acl_by_handle(hci_event_disconnection_complete_get_connection_handle(packet));
             }
             break;
         }
@@ -364,10 +549,14 @@ static void bp32_plat_init(int argc, const char** argv) {
 }
 
 static void bp32_plat_on_init_complete(void) {
-    // Mantener políticas GAP Classic predeterminadas de Bluepad32 (no tocar Nintendo Switch / genéricos BR/EDR).
-    // Para mandos BLE (Xbox Series, 8BitDo BLE, HOGP), reducir intervalo de conexión BLE de 10..30 ms (latencia=4)
-    // al mínimo del estándar Bluetooth LE: 7.5..11.25 ms (6..9 * 1.25 ms) con latencia de periférico = 0.
-    gap_set_connection_parameters(0x0030, 0x0030, 0x0006, 0x0009, 0, 0x0190, 0, 0);
+    // Mantener políticas GAP/BLE nativas de Bluepad32 (sin acaparar antena 2.4 GHz en CYW43439 durante emparejamiento).
+    bd_addr_t local_addr;
+    gap_local_bd_addr(local_addr);
+    if (!btstack_is_null(local_addr, 6)) {
+        memcpy(g_local_bt_mac, local_addr, 6);
+        g_local_bt_mac_valid = true;
+        g_hub_report_dirty   = true;
+    }
 
     g_hci_event_callback.callback = &bt_hci_event_handler;
     hci_add_event_handler(&g_hci_event_callback);
@@ -432,11 +621,12 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     tud_pico_service_usb_nonblocking();
     bp32_xinput_flush_dirty_hub();
 
-    // Diferir LED / barra de luz / vibración 180 ms para no saturar clones PS4/PS3 durante setup HID
+    // Diferir LED / barra de luz / vibración (350 ms en PS3 para completar enable report 0xF4, 180 ms en el resto)
+    uint32_t ready_delay_ms = (d->controller_type == CONTROLLER_TYPE_PS3Controller) ? 350u : 180u;
     btstack_run_loop_remove_timer(&g_ready_feedback_timers[slot]);
     btstack_run_loop_set_timer_context(&g_ready_feedback_timers[slot], (void*)(uintptr_t)slot);
     btstack_run_loop_set_timer_handler(&g_ready_feedback_timers[slot], ready_feedback_timer_handler);
-    btstack_run_loop_set_timer(&g_ready_feedback_timers[slot], 180);
+    btstack_run_loop_set_timer(&g_ready_feedback_timers[slot], ready_delay_ms);
     btstack_run_loop_add_timer(&g_ready_feedback_timers[slot]);
 
     if (g_connected_count >= CFG_TUD_XINPUT) {
@@ -444,8 +634,9 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
         g_scan_window_active = false;
         uni_bt_stop_scanning_safe();
     } else {
-        // Mantener búsqueda activa 8 s tras conectar un mando y luego silenciar Inquiry/BLE scan para cero lag
-        schedule_scan_auto_stop(8000);
+        // Mantener ventana amplia de 60 s tras conectar un mando para vincular mandos nuevos sin prisas;
+        // pasado el minuto en partida, silenciar Inquiry/BLE scan para dedicar 100% del radio a cero lag.
+        schedule_scan_auto_stop(60000);
     }
 
     return UNI_ERROR_SUCCESS;
@@ -555,7 +746,7 @@ static void __not_in_flash_func(bp32_plat_on_controller_data)(uni_hid_device_t* 
         } else if (!g_combo_pairing_latched[slot] && (now_ms - g_combo_hold_start_ms[slot]) >= 800u) {
             g_combo_pairing_latched[slot] = true;
             if (g_connected_count < CFG_TUD_XINPUT) {
-                open_pairing_scan_window(30000);
+                open_pairing_scan_window(60000);
                 if (d->report_parser.play_dual_rumble != NULL) {
                     d->report_parser.play_dual_rumble(d, 0, 80, 90, 90);
                 }
@@ -602,6 +793,10 @@ void bp32_xinput_bridge_init(void) {
     memset(g_last_rumble_weak, 0, sizeof(g_last_rumble_weak));
     memset(g_last_rumble_ms, 0, sizeof(g_last_rumble_ms));
     memset(g_last_led_mask, 0xFF, sizeof(g_last_led_mask));
+    memset(g_acl_conns, 0, sizeof(g_acl_conns));
+    memset(g_local_bt_mac, 0, sizeof(g_local_bt_mac));
+    g_local_bt_mac_valid   = false;
+    g_mac_frame_part       = 0;
     g_hub_report_dirty     = false;
     g_pending_policy_count = 0;
 }
@@ -638,6 +833,25 @@ void __not_in_flash_func(bp32_xinput_get_hub_report)(pico_hub_report64_t* out_re
         out_report->slots[i] = g_slot_states[i];
     }
     out_report->connected_mask = mask;
+
+    // Transmitir la dirección MAC Bluetooth local en mitades alternadas (reserved_hdr + reserved_tail[0..3])
+    // para que el plugin de Xbox 360 pueda emparejar mandos PS3 / clones PS3 por cable USB automáticamente.
+    if (g_local_bt_mac_valid) {
+        uint8_t part = (uint8_t)(g_mac_frame_part & 1u);
+        g_mac_frame_part ^= 1u;
+        out_report->reserved_hdr = (uint8_t)(0x80u | part);
+        if (part == 0u) {
+            out_report->reserved_tail[0] = g_local_bt_mac[0];
+            out_report->reserved_tail[1] = g_local_bt_mac[1];
+            out_report->reserved_tail[2] = g_local_bt_mac[2];
+        } else {
+            out_report->reserved_tail[0] = g_local_bt_mac[3];
+            out_report->reserved_tail[1] = g_local_bt_mac[4];
+            out_report->reserved_tail[2] = g_local_bt_mac[5];
+        }
+        out_report->reserved_tail[3] = (uint8_t)(g_local_bt_mac[0] ^ g_local_bt_mac[1] ^ g_local_bt_mac[2] ^
+                                                 g_local_bt_mac[3] ^ g_local_bt_mac[4] ^ g_local_bt_mac[5]);
+    }
 }
 
 void __not_in_flash_func(bp32_xinput_flush_dirty_hub)(void) {
@@ -657,6 +871,14 @@ bool __not_in_flash_func(bp32_xinput_is_dirty)(void) {
 
 uint8_t bp32_xinput_get_connected_count(void) {
     return g_connected_count;
+}
+
+bool bp32_xinput_get_local_bdaddr(uint8_t out_mac[6]) {
+    if (!out_mac || !g_local_bt_mac_valid) {
+        return false;
+    }
+    memcpy(out_mac, g_local_bt_mac, 6);
+    return true;
 }
 
 void bp32_xinput_on_usb_out_packet(const uint8_t* buffer, uint16_t len) {

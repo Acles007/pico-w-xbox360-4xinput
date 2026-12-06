@@ -1,5 +1,7 @@
 #include "tusb.h"
 #include "xinput_device.h"
+#include "bluepad32_xinput_bridge.h"
+#include <stdio.h>
 #include <string.h>
 
 //--------------------------------------------------------------------+
@@ -102,7 +104,7 @@ char const* string_desc_arr [] = {
     (const char[]) { 0x09, 0x04 },            // 0: Inglés (0x0409)
     "Bluepad32 / Pico4XInput",                // 1: Manufacturer
     "Pico W 4-Player Bluetooth Hub (Xbox360)", // 2: Product
-    "BP32HUB4P120"                            // 3: Serial
+    "BP32HUB4P121"                            // 3: Serial (reemplazado dinámicamente con MAC BT cuando está lista)
 };
 
 static uint16_t _desc_str[32];
@@ -110,6 +112,7 @@ static uint16_t _desc_str[32];
 uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
     (void) langid;
     uint8_t chr_count;
+    char mac_serial[28];
 
     if (index == 0) {
         memcpy(&_desc_str[1], string_desc_arr[0], 2);
@@ -118,6 +121,13 @@ uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
         if (!(index < sizeof(string_desc_arr) / sizeof(string_desc_arr[0]))) return NULL;
 
         const char* str = string_desc_arr[index];
+        uint8_t mac[6];
+        if (index == 3 && bp32_xinput_get_local_bdaddr(mac)) {
+            snprintf(mac_serial, sizeof(mac_serial), "BP32-%02X:%02X:%02X:%02X:%02X:%02X",
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            str = mac_serial;
+        }
+
         chr_count = (uint8_t) strlen(str);
         if (chr_count > 31) chr_count = 31;
 

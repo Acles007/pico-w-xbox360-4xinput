@@ -61,6 +61,9 @@ extern "C" VOID NTAPI XNotifyQueueUI(
 //-----------------------------------------------------------------------------
 #define PICO_HUB_USB_VID                   0x1209
 #define PICO_HUB_USB_PID                   0x3604
+#define SONY_USB_VID                       0x054C
+#define SONY_DS3_USB_PID                   0x0268
+#define SONY_PS3NAV_USB_PID                0x042F
 #define PICO_NUM_SLOTS                     4
 
 #define PICO_HUB_MAGIC0                    0xB3
@@ -227,7 +230,7 @@ struct PicoControllerExtension {
     volatile bool epOutOpen;
     volatile bool epOutBusy;
     volatile bool inTransferArmed;
-    BYTE          padOut;
+    volatile BYTE ps3PairStage;
     volatile DWORD lastInCompleteTick;
     DWORD          lastInRearmTick;
     DWORD          lastOutSubmitTick;
@@ -294,7 +297,8 @@ C_ASSERT(sizeof(PicoHubOutCmd8) == 8);
 //-----------------------------------------------------------------------------
 // Estado global de los 4 slots Bluetooth y pool estático USBD (cero heap leaks)
 //-----------------------------------------------------------------------------
-#define PICO_EXT_POOL_SIZE 8
+#define PICO_EXT_POOL_SIZE      8
+#define PICO_PS3_PAIR_POOL_SIZE 4
 
 struct PicoVirtualSlot {
     volatile bool     btConnected;
@@ -317,11 +321,20 @@ struct PicoVirtualSlot {
     XINPUT_GAMEPAD    gamepadState;
 } __declspec(align(4));
 
-static PicoControllerExtension  g_PicoExtPool[PICO_EXT_POOL_SIZE] = {};
-static volatile uint32_t        g_NextExtIdx                      = 0;
-static PicoControllerExtension* g_ActivePicoExt                   = nullptr;
-static volatile bool            g_PicoUsbActive                   = false;
-static volatile DWORD           g_LastXamInputPollTick            = 0;
+static PicoControllerExtension  g_PicoExtPool[PICO_EXT_POOL_SIZE]      = {};
+static volatile uint32_t        g_NextExtIdx                           = 0;
+static PicoControllerExtension* g_ActivePicoExt                        = nullptr;
+static volatile bool            g_PicoUsbActive                        = false;
+static volatile DWORD           g_LastXamInputPollTick                 = 0;
+
+static PicoControllerExtension  g_Ps3PairPool[PICO_PS3_PAIR_POOL_SIZE] = {};
+static volatile uint32_t        g_NextPs3PairIdx                       = 0;
+static uint8_t                  g_PicoBtMacHalf0[3]                    = {};
+static uint8_t                  g_PicoBtMacHalf1[3]                    = {};
+static bool                     g_HasMacHalf0                          = false;
+static bool                     g_HasMacHalf1                          = false;
+static uint8_t                  g_PicoBtMac[6]                         = {};
+static volatile bool            g_PicoBtMacValid                       = false;
 
 static PicoVirtualSlot          g_PicoSlots[PICO_NUM_SLOTS]      = {};
 static volatile bool            g_PrevBtConnected[PICO_NUM_SLOTS] = {};
@@ -483,6 +496,7 @@ static bool TrySendPicoOutCommand(uint8_t slotIdx, uint8_t cmdType, uint8_t arg0
 }
 
 static int OnPicoInterruptInComplete(DWORD trbPtr, int32_t status);
+static void StartPs3UsbMacPairingSequence(PicoControllerExtension* ext);
 
 //-----------------------------------------------------------------------------
 // Conciliación dinámica de enlaces virtuales en XAM + Autodiagnóstico xbGuard
@@ -491,6 +505,16 @@ static void ReconcileVirtualBindingsAndFeedback(void) {
     DWORD now = GetTickCount();
     bool usbLive = g_PicoUsbActive;
     PicoControllerExtension* activeExt = g_ActivePicoExt;
+
+    // Si había un mando PS3 conectado por cable USB esperando conocer la MAC BT de la Pico W, iniciarlo ahora
+    if (g_PicoBtMacValid) {
+        for (uint32_t i = 0; i < PICO_PS3_PAIR_POOL_SIZE; i++) {
+            PicoControllerExtension* ps3Ext = &g_Ps3PairPool[i];
+            if (ps3Ext->deviceHandle && !ps3Ext->cleanupDone && ps3Ext->ps3PairStage == 99u) {
+                StartPs3UsbMacPairingSequence(ps3Ext);
+            }
+        }
+    }
 
     // Watchdog OHCI EP IN 0x81: re-armar únicamente si UsbdQueueAsyncTransfer falló (!inTransferArmed)
     // durante un pico de carga de xbGuard, sin encolar jamás dos veces un UsbTrb ya activo en USBD.
@@ -654,7 +678,7 @@ static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
         Sleep(5);
     }
 
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.2.0 activo", NULL);
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.2.1 activo", NULL);
     DWORD nextNotifyAllowedTick = GetTickCount() + 2200u;
 
     while (true) {
@@ -704,6 +728,37 @@ static void ProcessPico64ByteHubReport(const uint8_t* rawBuf) {
     const PicoHubReport64* pkt = (const PicoHubReport64*)rawBuf;
     if (pkt->magic0 != PICO_HUB_MAGIC0 || pkt->magic1 != PICO_HUB_MAGIC1) {
         return;
+    }
+
+    // Reconstruir y verificar por XOR la dirección MAC Bluetooth local de 6 bytes de la Pico W
+    if ((pkt->reserved_hdr & 0xFEu) == 0x80u) {
+        if ((pkt->reserved_hdr & 0x01u) == 0u) {
+            g_PicoBtMacHalf0[0] = pkt->reserved_tail[0];
+            g_PicoBtMacHalf0[1] = pkt->reserved_tail[1];
+            g_PicoBtMacHalf0[2] = pkt->reserved_tail[2];
+            g_HasMacHalf0       = true;
+        } else {
+            g_PicoBtMacHalf1[0] = pkt->reserved_tail[0];
+            g_PicoBtMacHalf1[1] = pkt->reserved_tail[1];
+            g_PicoBtMacHalf1[2] = pkt->reserved_tail[2];
+            g_HasMacHalf1       = true;
+        }
+        if (g_HasMacHalf0 && g_HasMacHalf1) {
+            uint8_t xorCalc = (uint8_t)(g_PicoBtMacHalf0[0] ^ g_PicoBtMacHalf0[1] ^ g_PicoBtMacHalf0[2] ^
+                                        g_PicoBtMacHalf1[0] ^ g_PicoBtMacHalf1[1] ^ g_PicoBtMacHalf1[2]);
+            uint8_t nonZero = (uint8_t)(g_PicoBtMacHalf0[0] | g_PicoBtMacHalf0[1] | g_PicoBtMacHalf0[2] |
+                                        g_PicoBtMacHalf1[0] | g_PicoBtMacHalf1[1] | g_PicoBtMacHalf1[2]);
+            if (nonZero != 0 && xorCalc == pkt->reserved_tail[3]) {
+                g_PicoBtMac[0] = g_PicoBtMacHalf0[0];
+                g_PicoBtMac[1] = g_PicoBtMacHalf0[1];
+                g_PicoBtMac[2] = g_PicoBtMacHalf0[2];
+                g_PicoBtMac[3] = g_PicoBtMacHalf1[0];
+                g_PicoBtMac[4] = g_PicoBtMacHalf1[1];
+                g_PicoBtMac[5] = g_PicoBtMacHalf1[2];
+                __lwsync();
+                g_PicoBtMacValid = true;
+            }
+        }
     }
 
     DWORD now = GetTickCount();
@@ -939,6 +994,97 @@ static PicoControllerExtension* AllocatePicoExtensionSlot(void) {
     return &g_PicoExtPool[fallbackIdx];
 }
 
+static PicoControllerExtension* AllocatePs3PairExtensionSlot(void) {
+    for (uint32_t i = 0; i < PICO_PS3_PAIR_POOL_SIZE; i++) {
+        uint32_t idx = (g_NextPs3PairIdx + i) % PICO_PS3_PAIR_POOL_SIZE;
+        PicoControllerExtension* candidate = &g_Ps3PairPool[idx];
+        if (candidate->deviceHandle == nullptr || candidate->cleanupDone != 0) {
+            g_NextPs3PairIdx = idx + 1u;
+            return candidate;
+        }
+    }
+    return &g_Ps3PairPool[g_NextPs3PairIdx++ % PICO_PS3_PAIR_POOL_SIZE];
+}
+
+static int32_t OnPs3UsbPairStepComplete(DWORD trbPtr, int32_t status) {
+    if (!trbPtr) {
+        return -1;
+    }
+
+    PicoControllerExtension* ext = (PicoControllerExtension*)((BYTE*)(uintptr_t)trbPtr - offsetof(PicoControllerExtension, controlTrb));
+    if (!ext || !ext->deviceHandle || ext->cleanupDone) {
+        return -1;
+    }
+
+    if (ext->ps3PairStage == 1u) {
+        if (status != 0) {
+            ext->ps3PairStage = 0u;
+            return status;
+        }
+        if (!g_PicoBtMacValid) {
+            ext->ps3PairStage = 99u;
+            EnqueueHudNotification(L"Conecta la Pico W para vincular mando PS3");
+            return 0;
+        }
+        StartPs3UsbMacPairingSequence(ext);
+        return 0;
+    }
+
+    if (ext->ps3PairStage == 2u) {
+        // Tras leer (o intentar leer) 0x03F2 para despertar chips clon Shanwan/Gasia,
+        // grabar la dirección MAC Bluetooth de la Pico W mediante SET_REPORT Feature 0x03F5
+        ext->ps3PairStage = 3u;
+        memset(ext->outBuffer, 0, sizeof(ext->outBuffer));
+        ext->outBuffer[0] = 0x01;
+        ext->outBuffer[1] = 0x00;
+        memcpy(&ext->outBuffer[2], g_PicoBtMac, 6);
+
+        SendControlRequest(
+            ext->deviceHandle,
+            &ext->controlTrb,
+            0x21, // Host-to-Device | Class | Interface
+            0x09, // HID SET_REPORT
+            0x03F5,
+            ext->interfaceNumber,
+            8,
+            ext->outBuffer,
+            (DWORD)OnPs3UsbPairStepComplete
+        );
+        return 0;
+    }
+
+    if (ext->ps3PairStage == 3u) {
+        ext->ps3PairStage = 4u;
+        if (status == 0) {
+            EnqueueHudNotification(L"Mando PS3 vinculado! Desconecta cable y pulsa PS");
+        } else {
+            EnqueueHudNotification(L"Error USB al vincular mando PS3");
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
+static void StartPs3UsbMacPairingSequence(PicoControllerExtension* ext) {
+    if (!ext || !ext->deviceHandle || ext->cleanupDone || !g_PicoBtMacValid) {
+        return;
+    }
+    ext->ps3PairStage = 2u;
+    memset(ext->inBuffer, 0, sizeof(ext->inBuffer));
+    SendControlRequest(
+        ext->deviceHandle,
+        &ext->controlTrb,
+        0xA1, // Device-to-Host | Class | Interface
+        0x01, // HID GET_REPORT
+        0x03F2,
+        ext->interfaceNumber,
+        17,
+        ext->inBuffer,
+        (DWORD)OnPs3UsbPairStepComplete
+    );
+}
+
 static int HidAddDeviceHook(deviceHandle* handle) {
     if (handle && UsbdGetDeviceDescriptor && UsbdGetInterfaceDescriptor) {
         usb_device_descriptor* devDesc    = UsbdGetDeviceDescriptor(handle);
@@ -985,6 +1131,40 @@ static int HidAddDeviceHook(deviceHandle* handle) {
                 );
                 return 0;
             }
+
+            // Emparejamiento automático por cable USB de mandos PS3 / clones PS3 directamente en Xbox 360 (sin PC)
+            if (vid == SONY_USB_VID &&
+                (pid == SONY_DS3_USB_PID || pid == SONY_PS3NAV_USB_PID) &&
+                itfDesc->bInterfaceClass == 0x03) {
+                PicoControllerExtension* ps3Ext = AllocatePs3PairExtensionSlot();
+                memset(ps3Ext, 0, sizeof(PicoControllerExtension));
+
+                ps3Ext->deviceHandle    = handle;
+                ps3Ext->interfaceNumber = itfDesc->bInterfaceNumber;
+                ps3Ext->ps3PairStage    = 1u;
+                handle->driver          = ps3Ext;
+
+                UsbdAddDeviceComplete(handle, 0);
+
+                NTSTATUS status = UsbdOpenDefaultEndpoint(handle, (DWORD*)&ps3Ext->controlTrb);
+                if (NT_ERROR(status)) {
+                    ps3Ext->ps3PairStage = 0u;
+                    return status;
+                }
+
+                SendControlRequest(
+                    handle,
+                    &ps3Ext->controlTrb,
+                    0x00,
+                    0x09, // USB_REQUEST_SET_CONFIGURATION
+                    1,
+                    0,
+                    0,
+                    nullptr,
+                    (DWORD)OnPs3UsbPairStepComplete
+                );
+                return 0;
+            }
         }
     }
 
@@ -992,6 +1172,18 @@ static int HidAddDeviceHook(deviceHandle* handle) {
 }
 
 static int HidRemoveDeviceHook(deviceHandle* handle) {
+    for (uint32_t i = 0; i < PICO_PS3_PAIR_POOL_SIZE; i++) {
+        if (handle != nullptr && g_Ps3PairPool[i].deviceHandle == handle) {
+            PicoControllerExtension* ps3Ext = &g_Ps3PairPool[i];
+            ps3Ext->cleanupDone  = 1;
+            ps3Ext->ps3PairStage = 0u;
+            __lwsync();
+            ps3Ext->deviceHandle = nullptr;
+            handle->driver       = nullptr;
+            return 0;
+        }
+    }
+
     PicoControllerExtension* matchedExt = nullptr;
     for (uint32_t i = 0; i < PICO_EXT_POOL_SIZE; i++) {
         if (handle != nullptr && g_PicoExtPool[i].deviceHandle == handle) {

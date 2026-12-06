@@ -17,7 +17,7 @@ extern "C" {
 // Identificadores USB dedicados para el Hub 4P (clase HID 0x03 para evitar Wgc en Xbox 360)
 #define PICO_HUB_USB_VID                0x1209
 #define PICO_HUB_USB_PID                0x3604
-#define PICO_HUB_USB_BCD                0x0120
+#define PICO_HUB_USB_BCD                0x0121
 
 #define PICO_HUB_MAGIC0                 0xB3
 #define PICO_HUB_MAGIC1                 0x34 // '4'
