@@ -1,0 +1,98 @@
+diff --git a/src/components/bluepad32/bt/uni_bt_bredr.c b/src/components/bluepad32/bt/uni_bt_bredr.c
+index be3b272..1991bf8 100644
+--- a/src/components/bluepad32/bt/uni_bt_bredr.c
++++ b/src/components/bluepad32/bt/uni_bt_bredr.c
+@@ -31,8 +31,15 @@ static bool bt_bredr_enabled = true;
+ 
+ static void l2cap_create_control_connection(uni_hid_device_t* d) {
+     uint8_t status;
++    int saved_sec = uni_bt_get_gap_security_level();
++    if (d->controller_type == CONTROLLER_TYPE_PS3Controller) {
++        gap_set_security_level(LEVEL_0);
++    }
+     status = l2cap_create_channel(uni_bt_packet_handler, d->conn.btaddr, BLUETOOTH_PSM_HID_CONTROL,
+                                   UNI_BT_L2CAP_CHANNEL_MTU, &d->conn.control_cid);
++    if (d->controller_type == CONTROLLER_TYPE_PS3Controller) {
++        gap_set_security_level(saved_sec);
++    }
+     if (status) {
+         loge("\nConnecting or Auth to HID Control failed: 0x%02x", status);
+     } else {
+@@ -42,8 +49,15 @@ static void l2cap_create_control_connection(uni_hid_device_t* d) {
+ 
+ static void l2cap_create_interrupt_connection(uni_hid_device_t* d) {
+     uint8_t status;
++    int saved_sec = uni_bt_get_gap_security_level();
++    if (d->controller_type == CONTROLLER_TYPE_PS3Controller) {
++        gap_set_security_level(LEVEL_0);
++    }
+     status = l2cap_create_channel(uni_bt_packet_handler, d->conn.btaddr, BLUETOOTH_PSM_HID_INTERRUPT,
+                                   UNI_BT_L2CAP_CHANNEL_MTU, &d->conn.interrupt_cid);
++    if (d->controller_type == CONTROLLER_TYPE_PS3Controller) {
++        gap_set_security_level(saved_sec);
++    }
+     if (status) {
+         loge("\nConnecting or Auth to HID Interrupt failed: 0x%02x", status);
+     } else {
+@@ -701,9 +715,14 @@ void uni_bt_bredr_on_hci_pin_code_request(uint16_t channel, const uint8_t* packe
+             (d->cod & UNI_BT_COD_MINOR_KEYBOARD_AND_MICE);                        // and is it a mouse or keyboard ?
+     }
+ 
+-    if (is_mouse_or_keyboard) {
+-        // For mouse/keyboard, use "0000" as pins, which seems to be the expected one.
+-        // "1234" could also be a valid pin.
++    bool use_default_pin = is_mouse_or_keyboard;
++    if (!use_default_pin && d && !uni_hid_device_is_incoming(d) && strncmp(d->name, "Nintendo RVL", 12) != 0) {
++        // Mandos genéricos / clones BT 2.0 descubiertos por Inquiry esperan PIN estándar "0000"
++        use_default_pin = true;
++    }
++
++    if (use_default_pin) {
++        // For mouse/keyboard and outgoing non-Wii legacy gamepads, use "0000" as PIN.
+         logi("Using PIN code: '0000'\n");
+         gap_pin_code_response_binary(event_addr, (uint8_t*)"0000", 4);
+     } else {
+diff --git a/src/components/bluepad32/bt/uni_bt_le.c b/src/components/bluepad32/bt/uni_bt_le.c
+index 9acd7a2..9d55d40 100644
+--- a/src/components/bluepad32/bt/uni_bt_le.c
++++ b/src/components/bluepad32/bt/uni_bt_le.c
+@@ -565,6 +565,8 @@ static void uni_sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t
+                     gap_delete_bonding(type, addr);
+                     if (device && uni_hid_parser_switch2_is_device(device)) {
+                         sm_set_authentication_requirements(0);
++                    } else {
++                        sm_set_authentication_requirements(SM_AUTHREQ_BONDING);
+                     }
+                     sm_request_pairing(sm_event_reencryption_complete_get_handle(packet));
+                     break;
+@@ -604,9 +606,14 @@ static void uni_sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t
+                 case ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION:
+                     logi("Pairing failed, disconnected\n");
+                     break;
++                case ERROR_CODE_PIN_OR_KEY_MISSING:
++                    gap_delete_bonding((bd_addr_type_t)sm_event_pairing_complete_get_addr_type(packet), addr);
++                    hog_disconnect(con_handle);
++                    break;
+                 case ERROR_CODE_AUTHENTICATION_FAILURE: {
+                     uint8_t reason = sm_event_pairing_complete_get_reason(packet);
+                     logi("Pairing failed, reason = %u\n", reason);
++                    gap_delete_bonding((bd_addr_type_t)sm_event_pairing_complete_get_addr_type(packet), addr);
+                     if (uni_hid_parser_switch2_is_device(device)) {
+                         logi("Switch2: SMP pairing failed, disconnecting\n");
+                         hog_disconnect(device->conn.handle);
+diff --git a/src/components/bluepad32/parser/uni_hid_parser_ds3.c b/src/components/bluepad32/parser/uni_hid_parser_ds3.c
+index 07b7b76..f684c08 100644
+--- a/src/components/bluepad32/parser/uni_hid_parser_ds3.c
++++ b/src/components/bluepad32/parser/uni_hid_parser_ds3.c
+@@ -400,7 +400,10 @@ bool uni_hid_parser_ds3_does_name_match(struct uni_hid_device_s* d, const char*
+             ds3_instance_t* ins = get_ds3_instance(d);
+             ins->clone_controller = true;
+         }
+-    } else if (strncmp("Sony PLAYSTATION(R)3", name, 20) == 0) {
++    } else if (strncmp("Sony PLAYSTATION(R)3", name, 20) == 0 ||
++               strcmp("PS3 Controller", name) == 0 ||
++               strcmp("P3 Controller", name) == 0 ||
++               strcmp("SIXAXIS", name) == 0) {
+         ds3_instance_t* ins = get_ds3_instance(d);
+         ins->clone_controller = true;
+     } else {
