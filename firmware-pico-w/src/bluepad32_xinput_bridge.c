@@ -286,19 +286,6 @@ static void remove_acl_by_handle(hci_con_handle_t handle) {
     }
 }
 
-static void drop_stale_classic_key_on_inquiry(const bd_addr_t addr) {
-    // Si un mando está respondiendo activamente a Inquiry (modo emparejamiento / sync) y no está conectado,
-    // cualquier Link Key previa en Flash corresponde a un vínculo antiguo (ej. el mando se usó en otro dispositivo).
-    if (is_acl_addr_active(addr)) {
-        return;
-    }
-    link_key_t old_key;
-    link_key_type_t old_type;
-    if (gap_get_link_key_for_bd_addr((uint8_t*)addr, old_key, &old_type)) {
-        gap_drop_link_key_for_bd_addr((uint8_t*)addr);
-    }
-}
-
 static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
     ARG_UNUSED(channel);
     if (packet_type != HCI_EVENT_PACKET || !packet || size < 2) {
@@ -320,24 +307,6 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
                 }
             }
             break;
-
-        case GAP_EVENT_INQUIRY_RESULT: {
-            if (size < 8u) break;
-            bd_addr_t addr;
-            gap_event_inquiry_result_get_bd_addr(packet, addr);
-            drop_stale_classic_key_on_inquiry(addr);
-            break;
-        }
-
-        case HCI_EVENT_INQUIRY_RESULT:
-        case HCI_EVENT_INQUIRY_RESULT_WITH_RSSI:
-        case HCI_EVENT_EXTENDED_INQUIRY_RESPONSE: {
-            if (size < 9u) break;
-            bd_addr_t addr;
-            reverse_bytes(&packet[3], addr, 6);
-            drop_stale_classic_key_on_inquiry(addr);
-            break;
-        }
 
         case HCI_EVENT_CONNECTION_REQUEST: {
             if (size < 12u) break;
@@ -389,44 +358,26 @@ static void bt_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8_t*
             }
 
             hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
-            bool is_incoming = record_acl_connected(handle, addr);
+            (void)record_acl_connected(handle, addr);
 
-            // Solicitar cifrado anticipado ÚNICAMENTE en reconexiones entrantes que ya tienen Link Key guardada;
-            // nunca en conexiones salientes (Name Request / SDP) para no abortar mandos re-emparejados desde otro equipo.
-            if (is_incoming) {
-                link_key_t stored_key;
-                link_key_type_t stored_type;
-                if (gap_get_link_key_for_bd_addr(addr, stored_key, &stored_type) && !gap_authenticated(handle)) {
-                    gap_request_security_level(handle, LEVEL_2);
-                }
+            // Comportamiento original (v1.2.0): cifrado anticipado si ya hay Link Key guardada.
+            link_key_t stored_key;
+            link_key_type_t stored_type;
+            if (gap_get_link_key_for_bd_addr(addr, stored_key, &stored_type) && !gap_authenticated(handle)) {
+                gap_request_security_level(handle, LEVEL_2);
             }
             break;
         }
 
         case HCI_EVENT_AUTHENTICATION_COMPLETE_EVENT: {
             if (size < 5u) break;
-            uint8_t status = hci_event_authentication_complete_get_status(packet);
-            if (status != ERROR_CODE_SUCCESS) {
+            // Borrar la clave SOLO si el mando la rechazó explícitamente (PIN_OR_KEY_MISSING): vínculo caduco
+            // (mando usado en otro dispositivo). Cualquier otro fallo transitorio conserva la clave.
+            if (hci_event_authentication_complete_get_status(packet) == ERROR_CODE_PIN_OR_KEY_MISSING) {
                 hci_con_handle_t handle = hci_event_authentication_complete_get_connection_handle(packet);
                 bd_addr_t addr;
                 if (lookup_acl_addr_by_handle(handle, addr)) {
                     gap_drop_link_key_for_bd_addr(addr);
-                    if (g_connected_count < CFG_TUD_XINPUT) {
-                        open_pairing_scan_window(60000);
-                    }
-                }
-            }
-            break;
-        }
-
-        case HCI_EVENT_SIMPLE_PAIRING_COMPLETE: {
-            if (size < 9u) break;
-            if (hci_event_simple_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
-                bd_addr_t addr;
-                hci_event_simple_pairing_complete_get_bd_addr(packet, addr);
-                gap_drop_link_key_for_bd_addr(addr);
-                if (g_connected_count < CFG_TUD_XINPUT) {
-                    open_pairing_scan_window(60000);
                 }
             }
             break;
@@ -636,7 +587,7 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     } else {
         // Mantener ventana amplia de 60 s tras conectar un mando para vincular mandos nuevos sin prisas;
         // pasado el minuto en partida, silenciar Inquiry/BLE scan para dedicar 100% del radio a cero lag.
-        schedule_scan_auto_stop(60000);
+        schedule_scan_auto_stop(10000);
     }
 
     return UNI_ERROR_SUCCESS;
@@ -746,7 +697,7 @@ static void __not_in_flash_func(bp32_plat_on_controller_data)(uni_hid_device_t* 
         } else if (!g_combo_pairing_latched[slot] && (now_ms - g_combo_hold_start_ms[slot]) >= 800u) {
             g_combo_pairing_latched[slot] = true;
             if (g_connected_count < CFG_TUD_XINPUT) {
-                open_pairing_scan_window(60000);
+                open_pairing_scan_window(30000);
                 if (d->report_parser.play_dual_rumble != NULL) {
                     d->report_parser.play_dual_rumble(d, 0, 80, 90, 90);
                 }

@@ -1,7 +1,15 @@
 # Changelog
 
-Todas las novedades relevantes de este proyecto se documentan aquÃ­ siguiendo versionado semÃ¡ntico.
+Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.2.2] - 2026-12-12
+
+### Corregido (Regresiones de v1.2.1: mandos no vinculaban, clones PS4 se desconectaban a los 5 s, latencia aumentada)
+- **Causa raíz:** v1.2.1 borraba de Flash la Link Key de todo mando que apareciera en la búsqueda (Inquiry). Un mando recién vinculado sigue visible en modo emparejamiento, así que su clave se borraba al instante (no vinculaba / se cortaba a los ~5 s) y cada borrado bloqueaba la CPU por la escritura en Flash (picos de latencia).
+- Eliminado el borrado de claves por Inquiry. Solo se borra la clave cuando el mando la rechaza explícitamente (PIN_OR_KEY_MISSING), que es el caso real de un mando usado en otro dispositivo.
+- Revertido el parche de l2cap.c que aceptaba conexiones HID entrantes sin autenticar (causaba desconexión de clones PS4); se vuelve al comportamiento de v1.2.0.
+- Restaurado el cifrado anticipado con Link Key guardada para toda conexión (como v1.2.0) y la ventana de búsqueda a 10 s (en v1.2.1 eran 60 s, ocupando la antena y subiendo la latencia). Combo Back+Start abre 30 s.
+- Se conserva: vinculación PS3 por cable USB, MAC en el descriptor, blindaje xbGuard, USB 1000 Hz.
 ## [v1.2.1] - 2026-12-05
 
 ### Corregido (Emparejamiento de Mandos Nuevos, Mandos Usados en Otro Dispositivo y Mandos PS3 / Clones PS3)

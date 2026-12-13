@@ -678,7 +678,7 @@ static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
         Sleep(5);
     }
 
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.2.1 activo", NULL);
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.2.2 activo", NULL);
     DWORD nextNotifyAllowedTick = GetTickCount() + 2200u;
 
     while (true) {
