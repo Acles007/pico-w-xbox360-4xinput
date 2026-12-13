@@ -55,46 +55,33 @@ void __not_in_flash_func(tud_xinput_n_tx_complete_cb)(uint8_t instance) {
 // cero contención durante cálculo ECC/Flash de emparejamiento Bluetooth + 1000 Hz USB
 //--------------------------------------------------------------------+
 static void __not_in_flash_func(usb_poll_timer_handler)(btstack_timer_source_t* ts) {
-    tud_pico_service_usb_nonblocking();
+    tud_task_ext(0, false);
     bp32_xinput_flush_dirty_hub();
 
     uint32_t const now_ms = to_ms_since_boot(get_absolute_time());
 
-    // Mantener latido USB a 250 Hz (4 ms) en reposo mientras los cambios reales viajan al instante a 1000 Hz (1 ms)
+    // Mantener latido USB a 250 Hz (4 ms, bInterval=4) con los 4 slots atómicos
     if (now_ms - g_last_xinput_send_ms >= 4u) {
         g_last_xinput_send_ms = now_ms;
         send_keepalive_hub_report();
     }
 
-    // Máquina de recuperación USB inmune a pausas de red/XOSC/reinicios suaves de xbGuard
-    static uint16_t unconfigured_retries = 0;
-
+    // Recuperación suave solo si la Pico W fue enumerada en frío antes de cargar el plugin (máx 4 intentos, nunca desconecta una sesión ya configurada)
+    static uint8_t unconfigured_retries = 0;
     if (tud_pico_hub_configured()) {
         unconfigured_retries = 0;
-
-        if (!tud_suspended() && !g_usb_reconnecting) {
-            uint32_t last_xfer = tud_xinput_last_host_activity_ms();
-            if (last_xfer != 0 &&
-                (now_ms - last_xfer) >= 9000u &&
-                (now_ms - g_last_usb_reconnect_ms) >= 15000u) {
-                trigger_clean_usb_replug(750u, now_ms);
-            }
-        }
-    } else if (tud_pico_bus_enumerated() && !tud_suspended() && !g_usb_reconnecting) {
-        uint32_t cooldown_ms = (unconfigured_retries < 25u) ? 4500u : 8000u;
-        if (now_ms >= 5000u &&
-            (now_ms - tud_pico_last_enum_ms()) >= 3500u &&
-            (now_ms - g_last_usb_reconnect_ms) >= cooldown_ms) {
-            if (unconfigured_retries < 0xFFFEu) {
-                unconfigured_retries++;
-            }
-            trigger_clean_usb_replug(650u, now_ms);
+    } else if (tud_pico_bus_enumerated() && !tud_xinput_host_active() && !tud_suspended() &&
+               !g_usb_reconnecting && unconfigured_retries < 4u) {
+        if (now_ms >= 5500u &&
+            (now_ms - tud_pico_last_enum_ms()) >= 4000u &&
+            (now_ms - g_last_usb_reconnect_ms) >= 5500u) {
+            unconfigured_retries++;
+            trigger_clean_usb_replug(600u, now_ms);
         }
     }
 
-    // En btstack_run_loop_async_context (Pico SDK), set_timer suma +1 ms internamente;
-    // pasar 0 programa el próximo disparo exactamente a +1 ms (1000 Hz) sin bloquear BTstack.
-    btstack_run_loop_set_timer(ts, 0);
+    // Timer de 1 ms sin inanición del run loop de BTstack / CYW43439 SPI (igual que en v1.1.0)
+    btstack_run_loop_set_timer(ts, 1);
     btstack_run_loop_add_timer(ts);
 }
 
@@ -129,7 +116,7 @@ int main(void) {
     uni_init(0, NULL);
 
     btstack_run_loop_set_timer_handler(&g_usb_poll_timer, usb_poll_timer_handler);
-    btstack_run_loop_set_timer(&g_usb_poll_timer, 0);
+    btstack_run_loop_set_timer(&g_usb_poll_timer, 1);
     btstack_run_loop_add_timer(&g_usb_poll_timer);
 
     btstack_run_loop_execute();

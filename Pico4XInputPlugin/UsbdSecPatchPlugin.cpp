@@ -306,6 +306,7 @@ struct PicoVirtualSlot {
     volatile bool     btConnected;
     volatile bool     virtualBound;
     bool              lookupSupported;
+    uint8_t           lostBindStrikes;
     volatile uint8_t  btKind;
     volatile uint8_t  mappedUser;          // 0..3 asignado por XamUserBindDeviceCallback, o 0xFF
     volatile uint8_t  lastKnownUser;       // Último usuario válido (respaldo instantáneo durante re-bind de xbGuard)
@@ -381,6 +382,11 @@ typedef NTSTATUS                  (*usb_open_endpoint_func_t)(deviceHandle* hand
 typedef int                       (*usb_queue_async_transfer_func_t)(deviceHandle* handle, void* trb);
 typedef int                       (*usb_queue_close_endpoint_func_t)(deviceHandle* handle, UsbTrb* trb);
 typedef int                       (*usb_close_default_endpoint_func_t)(deviceHandle* handle, DWORD* pEndpoint);
+typedef NTSTATUS                  (*usb_reset_device_func_t)(void* handle);
+typedef void*                     (*usb_get_root_hub_node_func_t)(DWORD controllerIndex);
+typedef void*                     (*usb_get_port_node_func_t)(void* hubNode, DWORD portIndex);
+typedef NTSTATUS                  (NTAPI *xex_get_module_handle_func_t)(PSZ moduleName, PHANDLE hand);
+typedef NTSTATUS                  (NTAPI *xex_get_procedure_address_func_t)(HANDLE hand, DWORD dwOrdinal, PVOID pvAddress);
 typedef int                       (*hid_add_device_func_t)(deviceHandle* handle);
 typedef int                       (*hid_remove_device_func_t)(deviceHandle* handle);
 typedef DWORD                     (*xam_input_send_xenon_button_press_func_t)(DWORD dwUserIndex);
@@ -395,8 +401,14 @@ static usb_add_device_complete_func_t           UsbdAddDeviceComplete        = n
 static usb_open_default_endpoint_func_t         UsbdOpenDefaultEndpoint      = nullptr;
 static usb_open_endpoint_func_t                 UsbdOpenEndpoint             = nullptr;
 static usb_queue_async_transfer_func_t          UsbdQueueAsyncTransfer       = nullptr;
-static usb_queue_close_endpoint_func_t          UsbdQueueCloseEndpoint       = nullptr;
+static usb_queue_close_endpoint_func_t          UsbdQueueCloseEndpoint        = nullptr;
 static usb_close_default_endpoint_func_t        UsbdQueueCloseDefaultEndpoint = nullptr;
+static usb_reset_device_func_t                  UsbdResetDevice               = nullptr;
+static usb_get_root_hub_node_func_t             UsbdGetRootHubDeviceNode      = nullptr;
+static usb_get_port_node_func_t                 UsbdGetPortDeviceNode         = nullptr;
+static void*                                    XexGetModuleHandlePtr         = nullptr;
+static void*                                    XexGetProcedureAddressPtr     = nullptr;
+static HANDLE                                   g_UnifiedModuleHandle         = nullptr;
 static xam_input_send_xenon_button_press_func_t g_pfnXamInputSendXenonButtonPress = nullptr;
 
 extern "C" VOID XamInputSendXenonButtonPress(DWORD dwUserIndex) {
@@ -430,6 +442,8 @@ static Detour XInputdReadStateDetour;
 static Detour XamInputGetStateDetour;
 static Detour XamInputGetCapabilitiesDetour;
 static Detour XamInputSetStateDetour;
+static Detour XexGetModuleHandleDetour;
+static Detour XexGetProcedureAddressDetour;
 
 //-----------------------------------------------------------------------------
 // Utilidades de Caché de Instrucciones PowerPC y Endianness
@@ -562,49 +576,34 @@ static void ReconcileVirtualBindingsAndFeedback(void) {
         bool bt     = usbLive && slot.btConnected;
         bool vbound = slot.virtualBound;
 
-        // Verificar cada 80 ms que XAM conserve vivo el enlace del mando (protección frente a xbGuard / login XBL)
-        if (bt && vbound && (now - slot.lastLookupCheckTick) >= 80u) {
+        // Verificar cada 500 ms mediante el XamInputGetState original que XAM conserve vivo el enlace del mando.
+        // Jamás desvincula un mando activo; solo re-enlaza si xbGuard borró la tabla de dispositivos de XAM (4 fallos seguidos = 2 s).
+        if (bt && vbound && slot.mappedUser < PICO_NUM_SLOTS && (now - slot.lastLookupCheckTick) >= 500u) {
             slot.lastLookupCheckTick = now;
-
-            if (slot.lookupSupported && XamUserLookupDevice) {
-                DWORD liveUser = 0xFFFFFFFFu;
-                NTSTATUS stLookup = XamUserLookupDevice(PICO_VIRTUAL_CONTEXT_BASE + slotIdx, 0, &liveUser);
-                if (NT_ERROR(stLookup) || liveUser >= PICO_NUM_SLOTS) {
-                    slot.virtualBound        = false;
-                    slot.mappedUser          = 0xFF;
-                    slot.lookupSupported     = false;
-                    slot.lastBindAttemptTick = 0;
-                    __lwsync();
-                    vbound = false;
-                    DbgPrint("Pico4XInput | Slot %u perdio enlace en XAM (xbGuard/HUD), re-enlazando...\n",
-                             (unsigned)(slotIdx + 1));
-                } else if ((uint8_t)liveUser != slot.mappedUser) {
-                    slot.mappedUser     = (uint8_t)liveUser;
-                    slot.lastKnownUser  = (uint8_t)liveUser;
-                    slot.ledSyncPending = true;
-                    __lwsync();
+            if (XamInputGetStatePtr != nullptr) {
+                XINPUT_STATE probeState = {};
+                DWORD probeRc = Unified_OrigXamInputGetState(slot.mappedUser, 0, &probeState);
+                if (probeRc == ERROR_SUCCESS) {
+                    slot.lostBindStrikes = 0;
+                } else if (probeRc == ERROR_DEVICE_NOT_CONNECTED) {
+                    if (++slot.lostBindStrikes >= 4u) {
+                        slot.lostBindStrikes     = 0;
+                        slot.virtualBound        = false;
+                        slot.mappedUser          = 0xFF;
+                        slot.lastBindAttemptTick = 0;
+                        __lwsync();
+                        vbound = false;
+                        DbgPrint("Pico4XInput | Slot %u re-enlazando tras reinicio XAM de xbGuard...\n",
+                                 (unsigned)(slotIdx + 1));
+                    }
                 }
-            } else if ((now - g_LastXamInputPollTick) < 400u &&
-                       (now - slot.lastKernelReadTick) >= 2200u) {
-                // Respaldo: XAM está sondeando mandos activamente pero dejó de leer nuestro contexto virtual
-                XamUserBindDeviceCallback(
-                    PICO_VIRTUAL_BIND_ID_BASE + slotIdx,
-                    PICO_VIRTUAL_CONTEXT_BASE + slotIdx,
-                    0,
-                    true,
-                    nullptr
-                );
-                slot.virtualBound        = false;
-                slot.mappedUser          = 0xFF;
-                slot.lastBindAttemptTick = 0;
-                __lwsync();
-                vbound = false;
             }
         }
 
         if (!bt && vbound) {
             slot.virtualBound    = false;
             slot.lookupSupported = false;
+            slot.lostBindStrikes = 0;
             slot.mappedUser      = 0xFF;
             slot.lastKnownUser   = 0xFF;
             slot.ledSyncPending  = false;
@@ -643,16 +642,8 @@ static void ReconcileVirtualBindingsAndFeedback(void) {
                 slot.lastKernelReadTick  = now;
                 slot.lastLookupCheckTick = now;
                 slot.lookupSupported     = false;
-
-                if (XamUserLookupDevice) {
-                    DWORD verifyUser = 0xFFFFFFFFu;
-                    NTSTATUS stVerify = XamUserLookupDevice(PICO_VIRTUAL_CONTEXT_BASE + slotIdx, 0, &verifyUser);
-                    if (!NT_ERROR(stVerify) && verifyUser == (DWORD)boundUser) {
-                        slot.lookupSupported = true;
-                    }
-                }
-
-                slot.packetNumber += 2u;
+                slot.lostBindStrikes     = 0;
+                slot.packetNumber       += 2u;
                 __lwsync();
                 slot.virtualBound   = true;
                 slot.ledSyncPending = true;
@@ -682,6 +673,93 @@ static void ReconcileVirtualBindingsAndFeedback(void) {
     }
 }
 
+extern "C" BOOLEAN __stdcall MmIsAddressValid(PVOID VirtualAddress);
+
+static void ProbeColdBootHubTree(void* hubNode, int depth) {
+    if (!hubNode || depth > 3 || !UsbdGetPortDeviceNode || !UsbdGetDeviceDescriptor || !UsbdResetDevice) {
+        return;
+    }
+    for (DWORD port = 0; port < 8u; ++port) {
+        void* devNode = nullptr;
+        __try {
+            devNode = UsbdGetPortDeviceNode(hubNode, port);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            devNode = nullptr;
+        }
+        if (!devNode || !MmIsAddressValid(devNode)) {
+            continue;
+        }
+        usb_device_descriptor* dd = nullptr;
+        __try {
+            dd = UsbdGetDeviceDescriptor((deviceHandle*)devNode);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            dd = nullptr;
+        }
+        if (!dd || !MmIsAddressValid(dd) || dd->bLength < 18u || dd->bDescriptorType != 1u) {
+            continue;
+        }
+
+        uint16_t vid = bswap16(dd->idVendor);
+        uint16_t pid = bswap16(dd->idProduct);
+
+        // Recorrer hubs USB (0x09) sin resetearlos jamás
+        if (dd->bDeviceClass == 0x09u) {
+            ProbeColdBootHubTree(devNode, depth + 1);
+            continue;
+        }
+
+        // Jamás tocar dispositivos Microsoft (0x045E), Mass Storage (0x08 -> Usb: de ABadAvatar) ni dongles BT (0xE0)
+        if (vid == 0x045Eu || dd->bDeviceClass == 0x08u || dd->bDeviceClass == 0xE0u) {
+            continue;
+        }
+
+        // 1. Si la Raspberry Pi Pico W ya estaba conectada antes de ABadAvatar/xbGuard, re-enumerar quirúrgicamente solo su nodo
+        if (vid == PICO_HUB_USB_VID && pid == PICO_HUB_USB_PID) {
+            if (!g_PicoUsbActive) {
+                __try {
+                    UsbdResetDevice(devNode);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                Sleep(120);
+            }
+            continue;
+        }
+
+        // 2. Si hay un teclado, ratón o mando HID USB conectado antes del arranque y aún no reclamado por X360REMAP
+        bool isHidCandidate = (dd->bDeviceClass == 0x03u);
+        if (!isHidCandidate && dd->bDeviceClass == 0x00u && UsbdGetInterfaceDescriptor != nullptr) {
+            __try {
+                usb_interface_descriptor* itf = UsbdGetInterfaceDescriptor((deviceHandle*)devNode);
+                if (itf && MmIsAddressValid(itf) && itf->bInterfaceClass == 0x03u) {
+                    isHidCandidate = true;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        if (isHidCandidate && !X360Remap_IsDeviceClaimed(devNode)) {
+            __try {
+                UsbdResetDevice(devNode);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            Sleep(80);
+        }
+    }
+}
+
+static void ProbeColdBootUsbHidDevices(void) {
+    if (!UsbdGetRootHubDeviceNode || !UsbdGetPortDeviceNode || !UsbdResetDevice) {
+        return;
+    }
+    for (DWORD ctrl = 0; ctrl < 2u; ++ctrl) {
+        void* rootHub = nullptr;
+        __try {
+            rootHub = UsbdGetRootHubDeviceNode(ctrl);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            rootHub = nullptr;
+        }
+        if (rootHub && MmIsAddressValid(rootHub)) {
+            ProbeColdBootHubTree(rootHub, 0);
+        }
+    }
+}
+
 // Hilo de sistema persistente de baja latencia (200 Hz / 5 ms, inmune a cambios de título y xbGuard)
 static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
     (void)lpParam;
@@ -690,26 +768,38 @@ static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
     Sleep(1500);
     g_XboxReadyForVirtualBind = true;
 
+    // Inicializar X360REMAP fuera de DllMain cuando el sistema de archivos y XAM ya están listos
+    X360Remap_Init();
+
+    // Detectar automáticamente Pico W y teclados/ratones/HID USB ya conectados desde antes del arranque (sin desconectar/conectar)
+    ProbeColdBootUsbHidDevices();
+
     // Conciliar mandos cada 5 ms mientras se estabiliza el HUD del Dashboard / xbGuard (2.5 s)
     for (int i = 0; i < 500; i++) {
         ReconcileVirtualBindingsAndFeedback();
         Sleep(5);
     }
 
-    if (g_notifyUiSafe) {
-        XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.3.0 activo", NULL);
-    }
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.3.1 activo", NULL);
     DWORD nextNotifyAllowedTick = GetTickCount() + 2200u;
+    bool secondColdProbeDone = false;
+    DWORD secondColdProbeTick = GetTickCount() + 4500u;
 
     while (true) {
         ReconcileVirtualBindingsAndFeedback();
 
+        // Segundo barrido quirúrgico a los ~8.5 s por si ABadAvatar o xbGuard demoraron la liberación del bus
+        if (!secondColdProbeDone && (int32_t)(GetTickCount() - secondColdProbeTick) >= 0) {
+            secondColdProbeDone = true;
+            if (!g_PicoUsbActive) {
+                ProbeColdBootUsbHidDevices();
+            }
+        }
+
         if (g_NotifyReadIdx != g_NotifyWriteIdx && (int32_t)(GetTickCount() - nextNotifyAllowedTick) >= 0) {
             LONG r = g_NotifyReadIdx;
             __lwsync();
-            if (g_notifyUiSafe) {
-                XNotifyQueueUI(0x22, 0xFF, 2ULL, g_NotifyQueue[r].text, NULL);
-            }
+            XNotifyQueueUI(0x22, 0xFF, 2ULL, g_NotifyQueue[r].text, NULL);
             g_NotifyReadIdx = (r + 1) % MAX_PENDING_NOTIFICATIONS;
             nextNotifyAllowedTick = GetTickCount() + 2400u;
         }
@@ -1455,6 +1545,13 @@ static DWORD XamInputGetStateHook(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STAT
                 return btSt;
             }
         }
+
+        // 3. X360REMAP (teclado, ratón y mandos HID USB en Aurora / Dashboard / juegos)
+        DWORD remapSt = X360Remap_GetState(dwUserIndex, dwFlags, pState);
+        if (remapSt == ERROR_SUCCESS) {
+            g_ReentGetState.Leave(tid);
+            return remapSt;
+        }
         g_ReentGetState.Leave(tid);
     }
 
@@ -1625,6 +1722,33 @@ static void ApplyUsbdSecPatch(void) {
 //-----------------------------------------------------------------------------
 // Instalación de Hooks HID, Kernel XInputd y XAM
 //-----------------------------------------------------------------------------
+static NTSTATUS NTAPI XexGetModuleHandleHook(PSZ moduleName, PHANDLE hand) {
+    if (moduleName && hand && g_UnifiedModuleHandle != nullptr) {
+        if (_stricmp(moduleName, "AnyLink360.xex") == 0 ||
+            _stricmp(moduleName, "AnyLink360") == 0 ||
+            _stricmp(moduleName, "AnyLink360_RGH.xex") == 0 ||
+            _stricmp(moduleName, "AnyLink360_RGH_JTAG.xex") == 0 ||
+            _stricmp(moduleName, "AnyLink360_XeUnshackle.xex") == 0) {
+            *hand = g_UnifiedModuleHandle;
+            return STATUS_SUCCESS;
+        }
+    }
+    return XexGetModuleHandleDetour.GetOriginal<xex_get_module_handle_func_t>()(moduleName, hand);
+}
+
+static NTSTATUS NTAPI XexGetProcedureAddressHook(HANDLE hand, DWORD dwOrdinal, PVOID pvAddress) {
+    if (hand != nullptr && hand == g_UnifiedModuleHandle && pvAddress != nullptr) {
+        void* fn = Bt360_ResolveIpcOrdinal(dwOrdinal);
+        if (fn != nullptr) {
+            *(void**)pvAddress = fn;
+            return STATUS_SUCCESS;
+        }
+        *(void**)pvAddress = nullptr;
+        return (NTSTATUS)0xC000007AL; // STATUS_PROCEDURE_NOT_FOUND
+    }
+    return XexGetProcedureAddressDetour.GetOriginal<xex_get_procedure_address_func_t>()(hand, dwOrdinal, pvAddress);
+}
+
 static bool InitKernelAndXamHooks(void) {
     HANDLE hKernel = NULL;
     HANDLE hXam    = NULL;
@@ -1637,6 +1761,8 @@ static bool InitKernelAndXamHooks(void) {
     }
 
     // Exportaciones de xboxkrnl.exe
+    XexGetProcedureAddress(hKernel, 405, &XexGetModuleHandlePtr);
+    XexGetProcedureAddress(hKernel, 407, &XexGetProcedureAddressPtr);
     XexGetProcedureAddress(hKernel, 486, &XInputdReadStatePtr);
     XexGetProcedureAddress(hKernel, 740, &UsbdAddDeviceComplete);
     XexGetProcedureAddress(hKernel, 744, &UsbdGetEndpointDescriptor);
@@ -1645,7 +1771,10 @@ static bool InitKernelAndXamHooks(void) {
     XexGetProcedureAddress(hKernel, 748, &UsbdQueueAsyncTransfer);
     XexGetProcedureAddress(hKernel, 749, &UsbdQueueCloseDefaultEndpoint);
     XexGetProcedureAddress(hKernel, 750, &UsbdQueueCloseEndpoint);
+    XexGetProcedureAddress(hKernel, 758, &UsbdResetDevice);
     XexGetProcedureAddress(hKernel, 759, &UsbdGetDeviceDescriptor);
+    XexGetProcedureAddress(hKernel, 880, &UsbdGetRootHubDeviceNode);
+    XexGetProcedureAddress(hKernel, 881, &UsbdGetPortDeviceNode);
 
     // Exportaciones de xam.xex
     XexGetProcedureAddress(hXam, 401,  &XamInputGetStatePtr);
@@ -1697,16 +1826,13 @@ static bool InitKernelAndXamHooks(void) {
         *(uint16_t*)0x816AB7AA = 1500;
     }
 
-    // Desbloquear XNotifyQueueUI desde plugins en segundo plano sin necesitar JRPC2 (verificado como X360REMAP)
-    g_notifyUiSafe = false;
+    // Desbloquear XNotifyQueueUI desde plugins en segundo plano sin necesitar JRPC2 (compatible también con parches previos de xbGuard)
+    g_notifyUiSafe = true;
     if (NotificationPatchPtr) {
         short* patchSite = (short*)((uintptr_t)NotificationPatchPtr + 48);
         if (*patchSite == 0x409A) {
             *patchSite = 0x4800;
             FlushCodeCachePPC(patchSite, 8);
-            g_notifyUiSafe = true;
-        } else if (*patchSite == 0x4800) {
-            g_notifyUiSafe = true;
         }
     }
 
@@ -1714,6 +1840,18 @@ static bool InitKernelAndXamHooks(void) {
     g_ReentGetState.Reset();
     g_ReentGetCaps.Reset();
     g_ReentSetState.Reset();
+
+    if (XexGetModuleHandlePtr && !Unified_HasForeignHookAt(XexGetModuleHandlePtr)) {
+        XexGetModuleHandleDetour = Detour(XexGetModuleHandlePtr, (void*)XexGetModuleHandleHook);
+        XexGetModuleHandleDetour.Install();
+        FlushCodeCachePPC(XexGetModuleHandlePtr, 32);
+    }
+
+    if (XexGetProcedureAddressPtr && !Unified_HasForeignHookAt(XexGetProcedureAddressPtr)) {
+        XexGetProcedureAddressDetour = Detour(XexGetProcedureAddressPtr, (void*)XexGetProcedureAddressHook);
+        XexGetProcedureAddressDetour.Install();
+        FlushCodeCachePPC(XexGetProcedureAddressPtr, 32);
+    }
 
     if (HidAddDeviceTargetPtr) {
         HidAddDeviceDetour = Detour(HidAddDeviceTargetPtr, (void*)HidAddDeviceHook);
@@ -1815,9 +1953,9 @@ BOOL APIENTRY DllMain(HANDLE hInstDLL, DWORD dwReason, LPVOID lpReserved) {
     (void)lpReserved;
 
     if (dwReason == DLL_PROCESS_ATTACH) {
+        g_UnifiedModuleHandle = hInstDLL;
         ApplyUsbdSecPatch();
         InitKernelAndXamHooks();
-        X360Remap_Init();
         Bt360_StartMonitor(hInstDLL);
 
         if (hInstDLL) {

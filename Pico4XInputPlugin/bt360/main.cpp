@@ -2128,3 +2128,57 @@ void Bt360_StopMonitor() {
 bool Bt360_IsDongleActive() {
     return (g_btDriverPtr != NULL && g_btDriverPtr->IsAdapterConnected());
 }
+
+void* Bt360_ResolveIpcOrdinal(DWORD ordinal) {
+    switch (ordinal) {
+        case 1u:  return (void*)AnyLink360_GetVersion;
+        case 2u:  return (void*)AnyLink360_GetStatus;
+        case 3u:  return (void*)AnyLink360_StartScan;
+        case 4u:  return (void*)AnyLink360_StopScan;
+        case 5u:  return (void*)AnyLink360_ConnectDevice;
+        case 6u:  return (void*)AnyLink360_DisconnectDevice;
+        case 7u:  return (void*)AnyLink360_SetVolume;
+        case 8u:  return (void*)AnyLink360_SetMute;
+        case 9u:  return (void*)AnyLink360_StartTestTone440Hz;
+        case 10u: return (void*)AnyLink360_SaveConfig;
+        case 11u: return (void*)AnyLink360_ForgetSavedDevice;
+        case 12u: return (void*)AnyLink360_ForgetDeviceByMac;
+        case 13u: return (void*)AnyLink360_SetAudioProfileMode;
+        case 14u: return (void*)AnyLink360_GetUsbAudioStatus;
+        case 15u: return (void*)AnyLink360_SetAudioOutputMode;
+        case 16u: return (void*)AnyLink360_SetUsbAudioVolume;
+        case 17u: return (void*)AnyLink360_SetUsbAudioMute;
+        case 18u: return (void*)AnyLink360_SetUsbChannelMode;
+        case 19u: return (void*)AnyLink360_StartChannelTest;
+        case 20u: return (void*)AnyLink360_GetHidStatus;
+        case 21u: return (void*)AnyLink360_SetHidOptions;
+        case 22u: return (void*)AnyLink360_GetConflictText;
+        case 23u: return (void*)AnyLink360_SetRemap;
+        case 24u: return (void*)AnyLink360_ResetRemap;
+        case 25u: return (void*)AnyLink360_SaveRemap;
+        case 26u: return (void*)AnyLink360_SetLanguage;
+        case 27u: return (void*)AnyLink360_SetTheme;
+        case 28u: return (void*)AnyLink360_DisconnectControllers;
+        case 29u: return (void*)AnyLink360_FactoryReset;
+        case 30u: return (void*)AnyLink360_SetRemapAxis;
+        case 31u: return (void*)AnyLink360_SetSwapAB;
+        case 32u: return (void*)AnyLink360_GetRemapExt;
+        case 33u: return (void*)AnyLink360_SetManagerAdvanced;
+        case 34u: return (void*)AnyLink360_SetKbmEnabled;
+        case 35u: return (void*)AnyLink360_SetKbmSensitivity;
+        case 36u: return (void*)AnyLink360_SetKbmDeadzone;
+        case 37u: return (void*)AnyLink360_SetKbmInvertY;
+        case 38u: return (void*)AnyLink360_SetKbmKey;
+        case 39u: return (void*)AnyLink360_SetKbmMouse;
+        case 40u: return (void*)AnyLink360_ResetKbm;
+        case 41u: return (void*)AnyLink360_SetMicMonitor;
+        case 42u: return (void*)AnyLink360_PrepareExit;
+        case 43u: return (void*)AnyLink360_GetTitleExceptions;
+        case 44u: return (void*)AnyLink360_GetSeenTitles;
+        case 45u: return (void*)AnyLink360_SetTitleException;
+        case 46u: return (void*)AnyLink360_RemoveTitleException;
+        case 47u: return (void*)AnyLink360_GetCurrentTitleId;
+        case 48u: return (void*)AnyLink360_SetGuideSuppress;
+        default:  return NULL;
+    }
+}

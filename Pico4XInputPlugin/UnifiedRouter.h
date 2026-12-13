@@ -16,7 +16,7 @@ typedef LONG NTSTATUS;
 //   3. X360REMAP   (0x1000000D .. 0x10000010, UID 0xA7553960 + idx)  -> teclado/ratón/HID genéricos USB
 // ============================================================================
 
-#define UNIFIED_PLUGIN_VERSION      "1.3.0"
+#define UNIFIED_PLUGIN_VERSION      "1.3.1"
 #define PLUGIN_THREAD_STACK         0x10000u
 
 #define PICO_CTX_BASE               0x10000005u
@@ -119,6 +119,7 @@ void*    Unified_GetXamUserBindDeviceCallbackPtr();
 void     Bt360_StartMonitor(HANDLE hModule);
 void     Bt360_StopMonitor();
 bool     Bt360_IsDongleActive();
+void*    Bt360_ResolveIpcOrdinal(DWORD ordinal);
 NTSTATUS Bt360_ReadState(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData, PBOOL pbUnknown);
 DWORD    Bt360_GetState(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STATE pState);
 DWORD    Bt360_GetCapabilitiesEx(DWORD unk, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities);
@@ -126,9 +127,11 @@ DWORD    Bt360_SetState(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_VIBRATION pVib
 
 // Interfaz del subsistema X360REMAP - teclado, ratón y mandos USB HID genéricos
 bool     X360Remap_Init();
+bool     X360Remap_IsDeviceClaimed(void* handle);
 int      X360Remap_OnHidAddDevice(void* handle);
 int      X360Remap_OnHidRemoveDevice(void* handle);
 NTSTATUS X360Remap_ReadState(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData, PBOOL pbUnknown);
 void     X360Remap_OnRealPadRead(DWORD dwDeviceContext, NTSTATUS origStatus, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData);
+DWORD    X360Remap_GetState(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STATE pState);
 DWORD    X360Remap_GetCapabilitiesEx(DWORD unk, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities);
 DWORD    X360Remap_SetState(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_VIBRATION pVibration, BYTE bAmplitude, BYTE bFrequency, BYTE bOffset);

@@ -1,11 +1,15 @@
-<?xml version="1.0"?>
+<?xml version="1.0" encoding="utf-8"?>
 <xex>
   <format>
     <compressed/>
   </format>
   <mediatypes>
+    <default/>
     <allpackages/>
   </mediatypes>
+  <gameregion>
+    <all/>
+  </gameregion>
   <sysdll/>
-  <baseaddr addr="0x91DF0000"/>
+  <baseaddr addr="0x91A00000"/>
 </xex>

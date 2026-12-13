@@ -5664,17 +5664,15 @@ bool DetectIsKeyboard(HID_ReportInfo_t* info) {
 // input_state.json). Le mappage WASD/etc par defaut du clavier reste celui
 // deja utilise par le chemin boot (meme fichier X360Remap.json, meme
 // convention "keys").
-void HidFillDescriptorKeyboardState(const uint8_t* payload, Controller* ctrl) {
+void HidFillBootKeyboardState(const uint8_t* payload, ButtonsReport* out, Controller* ctrl);
+
+void HidFillDescriptorKeyboardState(const uint8_t* payload, ButtonsReport* out, Controller* ctrl) {
 	HID_ReportInfo_t* info = ctrl->reportInfo;
 	uint8_t reportId = ctrl->reportId;
-	if (!info) return;   // defensif - ne devrait jamais arriver ici (voir isBootProtocol dans le dispatcher)
+	if (!info) return;
 
-	// Two layouts exist on the keyboard page (2026-10-11):
-	//  - ARRAY (boot style, 6KRO): each item is a slot whose VALUE is a key code.
-	//  - BITMAP (N-key rollover, gaming keyboards): one 1-bit VARIABLE item per
-	//    key, whose USAGE is the key code and value 1 = held.
-	// The old code read only array slots 0-7 by usage number, so on a bitmap
-	// keyboard it saw just the bits of codes 0-7 and reported "1" as the key.
+	BootKeyboardReport synth = {};
+	int keyCount = 0;
 	uint8_t pressedCode = 0xFF;
 	uint8_t mods = 0;
 	for (HID_ReportItem_t* item = info->FirstReportItem; item; item = item->Next) {
@@ -5686,16 +5684,28 @@ void HidFillDescriptorKeyboardState(const uint8_t* payload, Controller* ctrl) {
 		const uint16_t code = bitmap ? item->Attributes.Usage.Usage : (uint16_t)item->Value;
 		if (bitmap && !item->Value) continue;
 		if (code >= 0xE0 && code <= 0xE7) { mods |= (uint8_t)(1 << (code - 0xE0)); continue; }
-		if (code > 3 && code < 0xE0 && pressedCode == 0xFF) pressedCode = (uint8_t)code;   // 1-3 = rollover/error codes
+		if (code > 3 && code < 0xE0) {
+			if (pressedCode == 0xFF) pressedCode = (uint8_t)code;
+			if (keyCount < 6) {
+				bool dup = false;
+				for (int k = 0; k < keyCount; ++k) { if (synth.keycodes[k] == (uint8_t)code) { dup = true; break; } }
+				if (!dup) synth.keycodes[keyCount++] = (uint8_t)code;
+			}
+		}
 	}
-	if (pressedCode == 0xFF) {
-		for (uint8_t bit = 0; bit < 8; bit++)
-			if ((mods >> bit) & 1) { pressedCode = 0xE0 + bit; break; }
+	synth.modifiers = mods;
+	if (out) {
+		HidFillBootKeyboardState((const uint8_t*)&synth, out, ctrl);
+	} else {
+		if (pressedCode == 0xFF) {
+			for (uint8_t bit = 0; bit < 8; bit++)
+				if ((mods >> bit) & 1) { pressedCode = 0xE0 + bit; break; }
+		}
+		ctrl->lastModifiers = mods;
+		ctrl->lastKeyCode = pressedCode;
+		g_overlayMods = mods;
+		g_overlayKeys[0] = pressedCode;
 	}
-	ctrl->lastModifiers = mods;
-	ctrl->lastKeyCode = pressedCode;
-	g_overlayMods = mods;
-	g_overlayKeys[0] = pressedCode;   // shortcut: one key at a time on this path, enough for keyboards seen so far
 }
 
 // Accumulates relative X/Y motion into the owning Controller (drained in
@@ -6224,12 +6234,12 @@ void HidFillBootKeyboardState(const uint8_t* payload, ButtonsReport* out, Contro
 	// Enter = A as well (2026-10-11): in the Studio and in every menu, a new
 	// player presses Enter to confirm. With Space only, the tester's keyboard
 	// "did nothing" in the Studio and he thought it had frozen.
-	out->a_button = IsKeyPressed(r, HID_KEY_SPACE) || IsKeyPressed(r, HID_KEY_ENTER);   // saut / valider
-	out->b_button = IsKeyPressed(r, HID_KEY_C);       // accroupi
-	out->x_button = IsKeyPressed(r, HID_KEY_R);       // recharger
-	out->y_button = IsKeyPressed(r, HID_KEY_E);       // interagir / utiliser
-	out->l1       = IsKeyPressed(r, HID_KEY_Q);       // grenade / competence
-	out->r1       = IsKeyPressed(r, HID_KEY_F);       // corps a corps
+	out->a_button = IsKeyPressed(r, HID_KEY_SPACE) || IsKeyPressed(r, HID_KEY_ENTER);
+	out->b_button = IsKeyPressed(r, HID_KEY_C) || IsKeyPressed(r, 0x2A);        // C o Backspace (regresar en Aurora / Dashboard)
+	out->x_button = IsKeyPressed(r, HID_KEY_R) || IsKeyPressed(r, 0x1B);        // R o X
+	out->y_button = IsKeyPressed(r, HID_KEY_E) || IsKeyPressed(r, 0x1C);        // E o Y
+	out->l1       = IsKeyPressed(r, HID_KEY_Q) || IsKeyPressed(r, 0x4B);        // Q o PageUp
+	out->r1       = IsKeyPressed(r, HID_KEY_F) || IsKeyPressed(r, 0x4E);        // F o PageDown
 	// Echap = Start : convention PC universelle pour ouvrir le menu.
 	//
 	// INTERACTION CONNUE, A SURVEILLER AU TEST : l'assistant de
@@ -6256,7 +6266,7 @@ void HidFillBootKeyboardState(const uint8_t* payload, ButtonsReport* out, Contro
 	// sur cette touche ouvrait le menu Xbox par-dessus l'application des que
 	// l'utilisateur corrigeait une faute de frappe. Alt droit est libre depuis
 	// que R3 est passe sur V, et ne se presse pas par accident.
-	out->xbox = (r->modifiers & HID_MOD_RALT) ? 1 : 0;
+	out->xbox = ((r->modifiers & HID_MOD_RALT) != 0) || IsKeyPressed(r, 0x4A); // Right Alt o tecla Home -> Guia Xbox
 
 	out->has_hat_switch = true;
 	if (IsKeyPressed(r, HID_KEY_UP))          out->hatSwitch = HatSwitch::HAT_UP;
@@ -9122,7 +9132,7 @@ int interruptHandler(DWORD deviceHandle, int32_t a2) {
 		// d'un mapping connu pour etre utile (defaut WASD/etc), contrairement
 		// a une manette inconnue.
 		else if (connectedControllers[index].isKeyboard) {
-			HidFillDescriptorKeyboardState(payload, &connectedControllers[index]);
+			HidFillDescriptorKeyboardState(payload, &buttonReport, &connectedControllers[index]);
 		}
 		else if (const HidDeviceMapping* gamepadMap = connectedControllers[index].map) {
 			// Pointeur lu une seule fois (AUDIT_2026-09.md, C4) : l'ancien code
@@ -10933,7 +10943,10 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 	return realStatus;
 }
 
+static volatile bool g_x360RemapReady = false;
+
 void X360Remap_OnRealPadRead(DWORD dwDeviceContext, NTSTATUS realStatus, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData) {
+	if (!g_x360RemapReady) return;
 	// Original controller: remap, turbo, macros, safety exit (2026-11-28), before
 	// the merge / camera code below, which then sees what the player meant.
 	if (realStatus == 0 && pInputData) XPadOnRead(dwDeviceContext, pdwPacketNumber, pInputData);
@@ -11153,8 +11166,8 @@ bool initFunctionPointers() {
 }
 
 bool X360Remap_Init() {
-	if ((XboxKrnlVersion->Build != 17559 && XboxKrnlVersion->Build != 17489) || IsTrayOpen()) {
-		SafeDbgPrint("X360Remap: Only 17559 and 17489 dashboards are currently supported or the disk tray is open. Aborting launch...\n");
+	if (XboxKrnlVersion->Build != 17559 && XboxKrnlVersion->Build != 17489) {
+		SafeDbgPrint("X360Remap: Only 17559 and 17489 dashboards are currently supported. Aborting launch...\n");
 		return false;
 	}
 	{
@@ -11362,43 +11375,82 @@ bool X360Remap_Init() {
 		SafeDbgPrint("X360Remap: Skipping boot USB driver reset (freeze workaround).\n");
 		FileLog("Boot USB reset SKIPPED - replug devices once the dashboard is up");
 
-		// Belt and braces: keep the claim blackout for the first few seconds
-		// anyway. Without the reset, anything plugged in at power-on is normally
-		// enumerated by the system before this plugin even loads (~4.6s in), so
-		// our hook never sees it - but if enumeration happens to land just after
-		// we install the hooks, we still do not want to claim a device that
-		// early. Costs nothing: such a device just needs the same replug.
-		g_bootUsbResetInProgress = true;
-		g_bootBlackoutStartedAt = GetTickCount();
+		// Sin blackout de 10 s: DO_BOOT_USB_RESET es 0 y la re-enumeracion en frio es quirurgica por nodo,
+		// permitiendo que cualquier teclado/raton conectado en Aurora funcione al instante.
+		g_bootUsbResetInProgress = false;
+		g_bootBlackoutStartedAt = 0;
 #endif // DO_BOOT_USB_RESET
+
+		g_x360RemapReady = true;
 
 		// Start mapping manager thread
 		BootStep("Step 7/7: starting the polling thread");
 		MakeThread((LPTHREAD_START_ROUTINE)MappingManagerThreadProc, nullptr);
-		// Si cette ligne apparait dans le journal, l'initialisation complete a
-		// abouti : tout gel survenant apres est ailleurs (thread de polling,
-		// hooks USB), plus dans le demarrage du plugin.
 		BootStep("Initialization done - plugin running");
 	}
 	return true;
 }
 
+bool X360Remap_IsDeviceClaimed(void* handle) {
+	if (!g_x360RemapReady || !handle) return false;
+	for (int i = 0; i < (int)(sizeof(connectedControllers) / sizeof(Controller)); ++i) {
+		if (connectedControllers[i].controllerDriver &&
+			connectedControllers[i].controllerDriver->deviceHandle == (deviceHandle*)handle) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int X360Remap_OnHidAddDevice(void* handle) {
+	if (!g_x360RemapReady) return Unified_OrigHidAddDevice(handle);
 	return HidAddDeviceHook((deviceHandle*)handle);
 }
 
 int X360Remap_OnHidRemoveDevice(void* handle) {
+	if (!g_x360RemapReady) return 0;
 	return HidRemoveDeviceHook((deviceHandle*)handle);
 }
 
 NTSTATUS X360Remap_ReadState(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData, PBOOL pbUnknown) {
+	if (!g_x360RemapReady) return ERROR_INVALID_PARAMETER;
 	return XInputdReadStateHook(dwDeviceContext, pdwPacketNumber, pInputData, pbUnknown);
 }
 
+DWORD X360Remap_GetState(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_STATE pState) {
+	(void)dwFlags;
+	if (!g_x360RemapReady || !pState) return ERROR_DEVICE_NOT_CONNECTED;
+	const DWORD actualUser = dwUserIndex & 0xFFu;
+	const bool anyUser = (actualUser == 0xFFu || actualUser == 0xFDu || (dwFlags & 0x40000000u) != 0u);
+	DWORD targetCtx = 0;
+	for (int i = 0; i < (int)(sizeof(connectedControllers) / sizeof(Controller)); ++i) {
+		if (connectedControllers[i].controllerDriver &&
+			connectedControllers[i].deviceContext >= X360REMAP_CTX_BASE) {
+			if (anyUser || connectedControllers[i].userIndex == actualUser) {
+				targetCtx = connectedControllers[i].deviceContext;
+				break;
+			}
+		}
+	}
+	if (targetCtx == 0) return ERROR_DEVICE_NOT_CONNECTED;
+	DWORD pkt = 0;
+	BOOL unk = FALSE;
+	XINPUT_GAMEPAD pad;
+	memset(&pad, 0, sizeof(pad));
+	if (XInputdReadStateHook(targetCtx, &pkt, &pad, &unk) != STATUS_SUCCESS) {
+		return ERROR_DEVICE_NOT_CONNECTED;
+	}
+	pState->dwPacketNumber = pkt;
+	pState->Gamepad = pad;
+	return ERROR_SUCCESS;
+}
+
 DWORD X360Remap_GetCapabilitiesEx(DWORD unk, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities) {
+	if (!g_x360RemapReady) return ERROR_DEVICE_NOT_CONNECTED;
 	return XamInputGetCapabilitiesExHook(unk, dwUserIndex, dwFlags, (XINPUT_CAPABILITIES_EX*)pCapabilities);
 }
 
 DWORD X360Remap_SetState(DWORD dwUserIndex, DWORD dwFlags, PXINPUT_VIBRATION pVibration, BYTE bAmplitude, BYTE bFrequency, BYTE bOffset) {
+	if (!g_x360RemapReady) return ERROR_DEVICE_NOT_CONNECTED;
 	return XamInputSetStateHook(dwUserIndex, dwFlags, (XINPUT_STATE*)pVibration, bAmplitude, bFrequency, bOffset);
 }

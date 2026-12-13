@@ -569,7 +569,6 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
 
     // Enviar notificación instantánea de conexión Bluetooth al host Xbox 360 / PC
     g_hub_report_dirty = true;
-    tud_pico_service_usb_nonblocking();
     bp32_xinput_flush_dirty_hub();
 
     // Diferir LED / barra de luz / vibración (350 ms en PS3 para completar enable report 0xF4, 180 ms en el resto)
@@ -585,9 +584,9 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
         g_scan_window_active = false;
         uni_bt_stop_scanning_safe();
     } else {
-        // Mantener ventana amplia de 60 s tras conectar un mando para vincular mandos nuevos sin prisas;
-        // pasado el minuto en partida, silenciar Inquiry/BLE scan para dedicar 100% del radio a cero lag.
-        schedule_scan_auto_stop(10000);
+        // Mantener ventana de 90 s tras conectar cada mando para vincular los 4 mandos sin prisas;
+        // pasado ese tiempo en partida, silenciar Inquiry/BLE scan para dedicar 100% del radio CYW43439 a cero lag.
+        schedule_scan_auto_stop(90000);
     }
 
     return UNI_ERROR_SUCCESS;
@@ -610,13 +609,14 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
         update_connected_count();
         reset_slot_idle((uint8_t)slot, false, PICO_BT_KIND_NONE);
         g_hub_report_dirty = true;
-        tud_pico_service_usb_nonblocking();
         bp32_xinput_flush_dirty_hub();
     }
 
-    // Reabrir escaneo solo si no queda ningún mando jugando; si hay mandos activos, Page Scan basta para reconectar
+    // Reabrir ventana de escaneo si queda cualquier slot libre (permanente con 0 mandos, 90 s si ya hay otros conectados)
     if (g_connected_count == 0) {
         open_pairing_scan_window(0);
+    } else if (g_connected_count < CFG_TUD_XINPUT) {
+        open_pairing_scan_window(90000);
     }
 }
 
@@ -714,8 +714,7 @@ static void __not_in_flash_func(bp32_plat_on_controller_data)(uni_hid_device_t* 
         rep.seq = (uint8_t)(g_slot_states[slot].seq + 1u);
         g_slot_states[slot] = rep;
         g_hub_report_dirty  = true;
-        // Drenar eventos USB completados y empujar trama 64B en el mismo microsegundo (cero espera de timer)
-        tud_pico_service_usb_nonblocking();
+        // Empujar trama atómica de 64B de inmediato si el endpoint USB está libre (sin reentrancia en tud_task)
         bp32_xinput_flush_dirty_hub();
     }
 }

@@ -863,8 +863,9 @@ static LONG OnCloseCompleteCb(void* /*trb*/, LONG /*status*/) {
         if (ep != 0) {
             g_drv.bulkInHandle = 0;
             g_drv.bulkInTrb.endpoint = 0;
+            g_drv.closeTrb.endpoint = ep;
             g_drv.closeTrb.savedEndpoint = ep;
-            g_drv.p_CloseEndpoint(dev, &g_drv.closeTrb.endpoint);
+            g_drv.p_CloseEndpoint(dev, &g_drv.closeTrb);
             return 0;
         }
 
@@ -872,24 +873,27 @@ static LONG OnCloseCompleteCb(void* /*trb*/, LONG /*status*/) {
         if (ep != 0) {
             g_drv.bulkOutHandle = 0;
             g_drv.bulkOutTrb.endpoint = 0;
+            g_drv.closeTrb.endpoint = ep;
             g_drv.closeTrb.savedEndpoint = ep;
-            g_drv.p_CloseEndpoint(dev, &g_drv.closeTrb.endpoint);
+            g_drv.p_CloseEndpoint(dev, &g_drv.closeTrb);
             return 0;
         }
 
         ep = g_drv.intrTrb.endpoint;
         if (ep != 0) {
             g_drv.intrTrb.endpoint = 0;
+            g_drv.closeTrb.endpoint = ep;
             g_drv.closeTrb.savedEndpoint = ep;
-            g_drv.p_CloseEndpoint(dev, &g_drv.closeTrb.endpoint);
+            g_drv.p_CloseEndpoint(dev, &g_drv.closeTrb);
             return 0;
         }
 
         ep = g_drv.ctrlTrb.trb.endpoint;
         if (ep != 0) {
             g_drv.ctrlTrb.trb.endpoint = 0;
+            g_drv.closeTrb.endpoint = ep;
             g_drv.closeTrb.savedEndpoint = ep;
-            g_drv.p_CloseDefaultEndpoint(dev, &g_drv.closeTrb.endpoint);
+            g_drv.p_CloseDefaultEndpoint(dev, &g_drv.closeTrb);
             return 0;
         }
 
@@ -907,7 +911,7 @@ static LONG OnCloseCompleteCb(void* /*trb*/, LONG /*status*/) {
         InterlockedExchange(&g_drv.stage, USB_STAGE_NONE);
         InterlockedExchange(&g_drv.detachLogPending, 1);
         InterlockedExchange(&g_drv.adapterChangedForUi, 1);
-        g_drv.p_RemoveDeviceComplete(dev);
+        // No invocar UsbdRemoveDeviceComplete (evita bloqueo de kernel Xbox 360 al desconectar dongle en caliente)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_drv.device = NULL;
         InterlockedExchange(&g_drv.removing, 0);
@@ -1764,9 +1768,7 @@ static void UsbdRemoveDeviceCb(void* device) {
             return;
         }
         if (!device || device != g_drv.device) {
-            if (device && g_drv.p_RemoveDeviceComplete) {
-                g_drv.p_RemoveDeviceComplete(device);
-            }
+            // Jamas invocar UsbdRemoveDeviceComplete sobre dispositivos USB ajenos
             return;
         }
         if (InterlockedCompareExchange(&g_drv.removing, 1, 0) != 0) {
@@ -1774,9 +1776,11 @@ static void UsbdRemoveDeviceCb(void* device) {
         }
         InterlockedExchange(&g_drv.stage, USB_STAGE_REMOVING);
         InterlockedExchange(&g_drv.scanning, 0);
-        g_drv.btStack.Reset();
-        g_drv.btStack.ResetHidState();
-        BtHid_Reset();
+        g_drv.adapterInfo.usbAttached = false;
+        g_drv.adapterInfo.hciReady    = false;
+        // Diferir btStack.Reset() / BtHid_Reset() a PASSIVE_LEVEL (HciWorkerThreadProc) para evitar deadlock DPC en CriticalSection
+        InterlockedExchange(&g_drv.detachLogPending, 1);
+        memset(&g_drv.closeTrb, 0, sizeof(g_drv.closeTrb));
         g_drv.closeTrb.callback = reinterpret_cast<u32>(OnCloseCompleteCb);
         OnCloseCompleteCb(NULL, 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3166,6 +3170,9 @@ void UsbBtDriver::WorkerThreadLoop() {
             }
 
             if (InterlockedExchange(&g_drv.detachLogPending, 0) != 0) {
+                g_drv.btStack.Reset();
+                g_drv.btStack.ResetHidState();
+                BtHid_Reset();
                 LogInfo("[BT] Adaptador USB Bluetooth desconectado de forma segura.");
                 ShowConsoleNotification(LT(LT_BT_DISCONNECTED));
             }

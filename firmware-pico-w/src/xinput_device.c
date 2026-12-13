@@ -31,7 +31,7 @@ void __not_in_flash_func(tud_pico_service_usb_nonblocking)(void) {
 bool __not_in_flash_func(tud_pico_hub_ready)(void) {
     uint8_t const rhport = 0;
     uint8_t const ep_in  = _hub_itf.ep_in;
-    return _hub_configured && tud_ready() && (ep_in != 0) && !usbd_edpt_busy(rhport, ep_in);
+    return tud_ready() && (ep_in != 0) && !usbd_edpt_busy(rhport, ep_in);
 }
 
 bool __not_in_flash_func(tud_pico_hub_send)(const pico_hub_report64_t* report) {

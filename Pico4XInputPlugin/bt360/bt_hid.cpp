@@ -740,10 +740,8 @@ static void SendFamilyHandshake(BtHidSlot& s) {
         static const u8 kDs5Feat[2] = { 0x43u, 0x05u }; // GET_REPORT Feature 0x05
         g_tr.sendL2capData(s.aclHandle, s.ctrlDcid, kDs5Feat, sizeof(kDs5Feat));
     } else if (s.info.family == HID_FAMILY_SWITCH_PRO && s.intrDcid != 0u) {
-        const LONG tp = InterlockedCompareExchange(&s.targetPlayer, 0, 0);
-        SendSwitchProSubcmd(s, 0x48u, 0x01u); // habilitar vibracion
+        // Escalonar subcomandos Switch Pro (enviar solo 0x03 0x30 primero; LED y rumble se envian en BtHid_Tick +120/+240ms)
         SendSwitchProSubcmd(s, 0x03u, 0x30u); // reportes completos 0x30
-        SendSwitchProSubcmd(s, 0x30u, static_cast<u8>(1u << (tp & 3))); // LED jugador
     } else if (s.info.family == HID_FAMILY_WII_REMOTE && s.intrDcid != 0u) {
         const LONG tp = InterlockedCompareExchange(&s.targetPlayer, 0, 0);
         const u8 led = static_cast<u8>((1u << (tp & 3)) << 4);
@@ -1658,7 +1656,18 @@ void BtHid_Tick(u32 elapsedMs) {
         BtHidSlot& s = g_slots[i];
         if (InterlockedCompareExchange(&s.active, 0, 0) == 0) continue;
         if (s.stage == BTHID_STAGE_READY) {
+            const u32 prevElapsed = s.readyElapsedMs;
             s.readyElapsedMs += elapsedMs;
+            if (s.info.family == HID_FAMILY_SWITCH_PRO && s.intrDcid != 0u && g_tr.sendL2capData) {
+                if (prevElapsed < 120u && s.readyElapsedMs >= 120u) {
+                    const LONG tp = InterlockedCompareExchange(&s.targetPlayer, 0, 0);
+                    SendSwitchProSubcmd(s, 0x30u, static_cast<u8>(1u << (tp & 3)));
+                } else if (prevElapsed < 240u && s.readyElapsedMs >= 240u) {
+                    SendSwitchProSubcmd(s, 0x48u, 0x01u);
+                } else if (prevElapsed < 360u && s.readyElapsedMs >= 360u) {
+                    SendSwitchProSubcmd(s, 0x03u, 0x30u);
+                }
+            }
             if (InterlockedCompareExchange(&s.reports, 0, 0) == 0 &&
                 !s.wakeProbeSent && s.readyElapsedMs >= 1200u) {
                 s.wakeProbeSent = true;

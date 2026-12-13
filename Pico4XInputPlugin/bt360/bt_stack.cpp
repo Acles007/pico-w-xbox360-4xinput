@@ -1201,7 +1201,7 @@ void BtStack::OnHciEvent(const u8* evt, u16 len) {
                         // salientes (antes solo se hacia en los entrantes).
                         u8 lpParams[4];
                         memcpy(&lpParams[0], &hLe, 2);
-                        lpParams[2] = 0x01u; // Solo Role Switch
+                        lpParams[2] = 0x05u; // Role Switch + Sniff permitido (evita lag de 2s en Nintendo Switch Pro / clones)
                         lpParams[3] = 0x00u;
                         m_transport.sendHciCmd(HCI_OP_WRITE_LINK_POLICY, lpParams, sizeof(lpParams));
 
@@ -1291,7 +1291,7 @@ void BtStack::OnHciEvent(const u8* evt, u16 len) {
 
                         u8 lpParams[4];
                         memcpy(&lpParams[0], &hLe, 2);
-                        lpParams[2] = 0x01u; // Solo Role Switch; desactiva Sniff/Hold/Park en este enlace
+                        lpParams[2] = 0x05u; // Role Switch + Sniff permitido (evita lag de 2s en Nintendo Switch Pro / clones)
                         lpParams[3] = 0x00u;
                         m_transport.sendHciCmd(HCI_OP_WRITE_LINK_POLICY, lpParams, sizeof(lpParams));
 
