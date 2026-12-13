@@ -515,8 +515,8 @@ static void RunAnyLinkMain(void* pluginModuleHandle) {
         Xv_SetKernelHooks(initCfg.xinputKernelHooks);
         Xv_SetEnabled(initCfg.hidInject);
         Xv_Initialize();
-        Overlay_SetEnabled(initCfg.overlayEnabled);
-        Overlay_Initialize();
+        // Overlay desactivado en modo unificado (evita interferir con Aurora / Pico W; se gestiona via AnyLink 360 Manager)
+        Overlay_SetEnabled(false);
     }
 
     if (!g_running) {
@@ -527,11 +527,15 @@ static void RunAnyLinkMain(void* pluginModuleHandle) {
         return;
     }
 
-    // 4. Instalar captura PCM del sistema en kernel (sin tocar hud.xex ni XAM)
+    // 4. Instalar captura PCM del sistema en kernel SOLO si hay adaptador BT conectado (no tocar MEC sin dongle BT)
     if (initCfg.safeMode) {
         LogInfo("[SAFE] Captura MEC omitida (audio del juego por HDMI/AV intacto).");
-    } else if (!audioCapture.Initialize()) {
-        LogInfo("Captura de audio del sistema no instalada (audio HDMI/AV intacto).");
+    } else if (btDriver.IsAdapterConnected()) {
+        if (!audioCapture.Initialize()) {
+            LogInfo("Captura de audio del sistema no instalada (audio HDMI/AV intacto).");
+        }
+    } else {
+        LogInfo("[BT] Sin dongle BT en arranque: captura MEC diferida hasta conectar adaptador Bluetooth.");
     }
 
     InterlockedExchange(&g_ipcReady, 1);

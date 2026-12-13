@@ -307,6 +307,7 @@ struct PicoVirtualSlot {
     volatile bool     virtualBound;
     bool              lookupSupported;
     uint8_t           lostBindStrikes;
+    volatile uint8_t  pendingNotifyEvent;  // 0=ninguno, 1=conectado, 2=desconectado (formateado solo en PASSIVE_LEVEL)
     volatile uint8_t  btKind;
     volatile uint8_t  mappedUser;          // 0..3 asignado por XamUserBindDeviceCallback, o 0xFF
     volatile uint8_t  lastKnownUser;       // Último usuario válido (respaldo instantáneo durante re-bind de xbGuard)
@@ -576,28 +577,18 @@ static void ReconcileVirtualBindingsAndFeedback(void) {
         bool bt     = usbLive && slot.btConnected;
         bool vbound = slot.virtualBound;
 
-        // Verificar cada 500 ms mediante el XamInputGetState original que XAM conserve vivo el enlace del mando.
-        // Jamás desvincula un mando activo; solo re-enlaza si xbGuard borró la tabla de dispositivos de XAM (4 fallos seguidos = 2 s).
-        if (bt && vbound && slot.mappedUser < PICO_NUM_SLOTS && (now - slot.lastLookupCheckTick) >= 500u) {
-            slot.lastLookupCheckTick = now;
-            if (XamInputGetStatePtr != nullptr) {
-                XINPUT_STATE probeState = {};
-                DWORD probeRc = Unified_OrigXamInputGetState(slot.mappedUser, 0, &probeState);
-                if (probeRc == ERROR_SUCCESS) {
-                    slot.lostBindStrikes = 0;
-                } else if (probeRc == ERROR_DEVICE_NOT_CONNECTED) {
-                    if (++slot.lostBindStrikes >= 4u) {
-                        slot.lostBindStrikes     = 0;
-                        slot.virtualBound        = false;
-                        slot.mappedUser          = 0xFF;
-                        slot.lastBindAttemptTick = 0;
-                        __lwsync();
-                        vbound = false;
-                        DbgPrint("Pico4XInput | Slot %u re-enlazando tras reinicio XAM de xbGuard...\n",
-                                 (unsigned)(slotIdx + 1));
-                    }
-                }
+        // Drenar notificaciones de conexion/desconexion Bluetooth de forma segura en PASSIVE_LEVEL (cero CRT en DPC USB)
+        uint8_t ev = slot.pendingNotifyEvent;
+        if (ev != 0u) {
+            slot.pendingNotifyEvent = 0u;
+            wchar_t msg[64];
+            if (ev == 1u) {
+                swprintf(msg, 64, L"Mando Slot %u conectado (%ls)",
+                         (unsigned)(slotIdx + 1), GetControllerKindName(slot.btKind));
+            } else {
+                swprintf(msg, 64, L"Mando Slot %u desconectado", (unsigned)(slotIdx + 1));
             }
+            EnqueueHudNotification(msg);
         }
 
         if (!bt && vbound) {
@@ -780,7 +771,7 @@ static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
         Sleep(5);
     }
 
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.3.1 activo", NULL);
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.3.2 activo", NULL);
     DWORD nextNotifyAllowedTick = GetTickCount() + 2200u;
     bool secondColdProbeDone = false;
     DWORD secondColdProbeTick = GetTickCount() + 4500u;
@@ -886,10 +877,7 @@ static void ProcessPico64ByteHubReport(const uint8_t* rawBuf) {
         if (nowConnected && !g_PrevBtConnected[slotIdx]) {
             g_PrevBtConnected[slotIdx] = true;
             slot.prevGuidePressed      = false;
-            wchar_t msg[64];
-            swprintf(msg, 64, L"Mando Slot %u conectado (%ls)",
-                     (unsigned)(slotIdx + 1), GetControllerKindName(src.bt_kind));
-            EnqueueHudNotification(msg);
+            slot.pendingNotifyEvent    = 1u;
         } else if (!nowConnected && g_PrevBtConnected[slotIdx]) {
             g_PrevBtConnected[slotIdx] = false;
             slot.prevGuidePressed      = false;
@@ -897,9 +885,7 @@ static void ProcessPico64ByteHubReport(const uint8_t* rawBuf) {
             memset(&slot.gamepadState, 0, sizeof(XINPUT_GAMEPAD));
             __lwsync();
             slot.packetNumber++;
-            wchar_t msg[64];
-            swprintf(msg, 64, L"Mando Slot %u desconectado", (unsigned)(slotIdx + 1));
-            EnqueueHudNotification(msg);
+            slot.pendingNotifyEvent    = 2u;
             continue;
         }
 

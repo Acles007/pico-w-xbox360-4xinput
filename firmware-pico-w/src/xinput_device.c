@@ -13,6 +13,7 @@ typedef struct {
 
 CFG_TUSB_MEM_SECTION static pico_hub_itf_t _hub_itf;
 static volatile bool     _hub_configured      = false;
+static volatile bool     _host_polled_ep_in   = false;
 static volatile bool     _xinput_host_active  = false;
 static volatile bool     _usb_bus_enumerated  = false;
 static volatile uint32_t _usb_last_enum_ms    = 0;
@@ -50,6 +51,10 @@ bool tud_pico_hub_configured(void) {
     return _hub_configured && tud_mounted();
 }
 
+bool tud_pico_host_polled_ep_in(void) {
+    return _host_polled_ep_in;
+}
+
 bool tud_xinput_host_active(void) {
     if (!_xinput_host_active) {
         return false;
@@ -77,6 +82,7 @@ uint32_t tud_xinput_last_host_activity_ms(void) {
 
 void tud_umount_cb(void) {
     _hub_configured     = false;
+    _host_polled_ep_in  = false;
     _xinput_host_active = false;
 }
 
@@ -97,6 +103,7 @@ static void pico_hub_init(void) {
     tu_memclr(&_hub_itf, sizeof(_hub_itf));
     _hub_itf.itf_num     = 0xFF;
     _hub_configured      = false;
+    _host_polled_ep_in   = false;
     _xinput_host_active  = false;
     _xinput_last_xfer_ms = 0;
 }
@@ -181,6 +188,9 @@ static bool __not_in_flash_func(pico_hub_xfer_cb)(uint8_t rhport, uint8_t ep_add
     if (result == XFER_RESULT_SUCCESS) {
         _xinput_host_active  = true;
         _xinput_last_xfer_ms = to_ms_since_boot(get_absolute_time());
+        if (ep_addr == _hub_itf.ep_in) {
+            _host_polled_ep_in = true;
+        }
     }
 
     if (ep_addr == _hub_itf.ep_in) {

@@ -66,16 +66,18 @@ static void __not_in_flash_func(usb_poll_timer_handler)(btstack_timer_source_t* 
         send_keepalive_hub_report();
     }
 
-    // Recuperación suave solo si la Pico W fue enumerada en frío antes de cargar el plugin (máx 4 intentos, nunca desconecta una sesión ya configurada)
-    static uint8_t unconfigured_retries = 0;
-    if (tud_pico_hub_configured()) {
-        unconfigured_retries = 0;
-    } else if (tud_pico_bus_enumerated() && !tud_xinput_host_active() && !tud_suspended() &&
-               !g_usb_reconnecting && unconfigured_retries < 4u) {
-        if (now_ms >= 5500u &&
-            (now_ms - tud_pico_last_enum_ms()) >= 4000u &&
+    // Auto-replug USB limpio mientras Xbox 360 haya enumerado (o incluso enviado SET_CONFIGURATION antes de cargar
+    // el plugin en ABadAvatar/xbGuard), pero nuestro plugin aun NO haya leído EP IN 0x81 (_host_polled_ep_in == false).
+    // Una vez que el plugin lee EP IN 0x81 por primera vez, se detiene permanentemente (cero cortes en partida).
+    static uint8_t unpolled_retries = 0;
+    if (tud_pico_host_polled_ep_in()) {
+        unpolled_retries = 0;
+    } else if (tud_pico_bus_enumerated() && !tud_suspended() &&
+               !g_usb_reconnecting && unpolled_retries < 12u) {
+        if (now_ms >= 6000u &&
+            (now_ms - tud_pico_last_enum_ms()) >= 4500u &&
             (now_ms - g_last_usb_reconnect_ms) >= 5500u) {
-            unconfigured_retries++;
+            unpolled_retries++;
             trigger_clean_usb_replug(600u, now_ms);
         }
     }

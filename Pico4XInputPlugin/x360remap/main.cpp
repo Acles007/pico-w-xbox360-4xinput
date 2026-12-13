@@ -11317,8 +11317,7 @@ bool X360Remap_Init() {
 
 		BootStep("Step 5/7: USB/XInput detours managed by UnifiedRouter");
 
-		InstallVdSwapHook();
-		InstallBlackBox();
+		// En modo unificado omitimos VdSwapHook y BlackBox para no interferir con Aurora ni juegos
 		SafeDbgPrint("X360Remap: Subsistema registrado en UnifiedRouter\n");
 		FileLog("Hooks registered via UnifiedRouter");
 		BootStep("Step 6/7: all hooks active via UnifiedRouter");

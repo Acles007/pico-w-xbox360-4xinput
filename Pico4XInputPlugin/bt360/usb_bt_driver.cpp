@@ -2478,14 +2478,18 @@ static bool RunHciInitializationSequence() {
         LogError("[BT] HCI_Read_BD_ADDR (0x1009) fallo.");
     }
 
-    // d1) HCI_Set_Event_Mask (0x0C01) - 8 bytes explícitos solicitados para CSR8510
-    static const u8 kFullEventMask[8]  = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0xBFu, 0x3Du };
-    static const u8 kBasicEventMask[8] = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0x00u, 0x00u };
+    // d1) HCI_Set_Event_Mask (0x0C01) - 3 niveles de compatibilidad (BT 4/5 EIR+LE -> BT 2.1 EIR -> BT 1.2/2.0 Legacy)
+    static const u8 kFullEventMask[8]   = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0xBFu, 0x3Du };
+    static const u8 kBasicEventMask[8]  = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0x00u, 0x00u };
+    static const u8 kLegacyEventMask[8] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x1Fu, 0x00u, 0x00u };
     bool maskOk = false;
     if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kFullEventMask, 8, evt, evtLen, 1200) &&
         evtLen >= 6 && evt[5] == 0x00u) {
         maskOk = true;
     } else if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kBasicEventMask, 8, evt, evtLen, 1200) &&
+               evtLen >= 6 && evt[5] == 0x00u) {
+        maskOk = true;
+    } else if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kLegacyEventMask, 8, evt, evtLen, 1200) &&
                evtLen >= 6 && evt[5] == 0x00u) {
         maskOk = true;
     }
@@ -2500,12 +2504,24 @@ static bool RunHciInitializationSequence() {
     }
     LogInfo("[BT] HCI_Set_Event_Filter (0x0C05, 0x00): %s.", filterOk ? "OK" : "omitido");
 
-    // d3) HCI_Write_Inquiry_Mode (0x0C45) = 0x00 (modo estándar compatible con CSR8510 A10 rev 0x3120)
-    u8 inqMode = 0x00u;
+    // d3) HCI_Write_Inquiry_Mode (0x0C45): preferir EIR (0x02) para bocinas/mandos modernos, con fallback RSSI (0x01) y Standard (0x00)
+    u8 inqMode = 0x02u;
     bool inqModeOk = false;
     if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
         evtLen >= 6 && evt[5] == 0x00u) {
         inqModeOk = true;
+    } else {
+        inqMode = 0x01u;
+        if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
+            evtLen >= 6 && evt[5] == 0x00u) {
+            inqModeOk = true;
+        } else {
+            inqMode = 0x00u;
+            if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
+                evtLen >= 6 && evt[5] == 0x00u) {
+                inqModeOk = true;
+            }
+        }
     }
     LogInfo("[BT] HCI_Write_Inquiry_Mode (0x0C45, modo=0x%02X): %s.",
             static_cast<unsigned>(inqMode),
@@ -2539,7 +2555,7 @@ static bool RunHciInitializationSequence() {
     static const u8 kAudioSrcCod[3] = { 0x04u, 0x01u, 0x08u };
     SendHciCommandAndWaitComplete(HCI_OP_WRITE_CLASS_OF_DEVICE, kAudioSrcCod, 3, evt, evtLen, 800);
 
-    static const u8 kLinkPolicy[2] = { 0x01u, 0x00u };
+    static const u8 kLinkPolicy[2] = { 0x05u, 0x00u };
     SendHciCommandAndWaitComplete(HCI_OP_WRITE_DEFAULT_LINK_POLICY, kLinkPolicy, 2, evt, evtLen, 800);
 
     // Page Timeout 5.12 s (0x2000 * 0.625 ms), igual que BT360. Con el valor
@@ -2716,12 +2732,22 @@ static void RunBluetoothDiscoveryScan() {
 
     FlushHciEvents();
 
+    // Asegurar filtros limpios y Inquiry+Page Scan habilitados antes de buscar (compatible con bocinas UE Wonderboom 2 y mandos)
+    {
+        u8 flt = 0x00u;
+        u8 scanBoth = 0x03u;
+        u8 preEvt[kHciEvtMaxBytes];
+        u16 preLen = 0;
+        SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_FILTER, &flt, 1, preEvt, preLen, 600);
+        SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &scanBoth, 1, preEvt, preLen, 600);
+    }
+
     EnterCriticalSection(&g_drv.lock);
     InterlockedExchange(&g_drv.discoveredCount, 0);
     memset(g_drv.discovered, 0, sizeof(g_drv.discovered));
     LeaveCriticalSection(&g_drv.lock);
 
-    LogInfo("[BT] Iniciando escaneo Bluetooth (HCI_Inquiry ~7.68s, modo 0x00, max %d disp)...", kMaxBtScanDevices);
+    LogInfo("[BT] Iniciando escaneo Bluetooth (HCI_Inquiry ~7.68s, EIR/RSSI, max %d disp)...", kMaxBtScanDevices);
 
     // HCI_Inquiry (0x0401): GIAC LAP 0x9E8B33 en LE {0x33,0x8B,0x9E}, duracion 0x06 (~7.68s), respuestas ilimitadas 0x00
     static const u8 kInquiryParams[5] = { 0x33u, 0x8Bu, 0x9Eu, 0x06u, 0x00u };
@@ -2768,7 +2794,14 @@ static void RunBluetoothDiscoveryScan() {
             if (evt[0] == HCI_EVT_INQUIRY_RESULT ||
                 evt[0] == HCI_EVT_INQUIRY_RESULT_RSSI ||
                 evt[0] == HCI_EVT_EXT_INQUIRY_RESULT) {
+                const int prevFound = foundCount;
                 ParseInquiryEvent(evt, len, found, foundCount);
+                if (foundCount > prevFound) {
+                    EnterCriticalSection(&g_drv.lock);
+                    memcpy(g_drv.discovered, found, static_cast<size_t>(foundCount) * sizeof(BtDiscoveredDevice));
+                    InterlockedExchange(&g_drv.discoveredCount, static_cast<LONG>(foundCount));
+                    LeaveCriticalSection(&g_drv.lock);
+                }
             } else if (evt[0] == HCI_EVT_INQUIRY_COMPLETE) {
                 inquiryComplete = true;
                 break;
@@ -2806,13 +2839,19 @@ static void RunBluetoothDiscoveryScan() {
         InterlockedExchange(&g_drv.lastInquiryTimedOut, 0);
     }
 
-    // Second pass: si el primer Inquiry no encontro nada, reintentar una vez con
-    // una ventana mas larga. Esto evita el clasico "el primer escaneo no ve nada".
+    // Second pass: si el primer Inquiry (EIR) no encontro nada, cambiar a modo Standard (0x00)
+    // y reintentar 10.24 s (cubre dongles CSR8510 clon / antiguos que solo reportan resultados 0x02 estandar).
     if (foundCount == 0 &&
         InterlockedCompareExchange(&g_drv.removing, 0, 0) == 0 &&
         InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) == 0 &&
         InterlockedCompareExchange(&g_drv.scanCancelRequested, 0, 0) == 0) {
-        LogInfo("[BT] Primer Inquiry sin resultados; segundo intento de escaneo (10.24 s)...");
+        LogInfo("[BT] Primer Inquiry sin resultados; segundo intento en modo Standard 0x00 (10.24 s)...");
+        {
+            u8 stdMode = 0x00u;
+            u8 modeEvt[kHciEvtMaxBytes];
+            u16 modeLen = 0;
+            SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &stdMode, 1, modeEvt, modeLen, 700);
+        }
         FlushHciEvents();
         Sleep(200);
         static const u8 kRetryParams[5] = { 0x33u, 0x8Bu, 0x9Eu, 0x08u, 0x00u };
@@ -2836,7 +2875,14 @@ static void RunBluetoothDiscoveryScan() {
                     if (evt[0] == HCI_EVT_INQUIRY_RESULT ||
                         evt[0] == HCI_EVT_INQUIRY_RESULT_RSSI ||
                         evt[0] == HCI_EVT_EXT_INQUIRY_RESULT) {
+                        const int prevFound = foundCount;
                         ParseInquiryEvent(evt, len, found, foundCount);
+                        if (foundCount > prevFound) {
+                            EnterCriticalSection(&g_drv.lock);
+                            memcpy(g_drv.discovered, found, static_cast<size_t>(foundCount) * sizeof(BtDiscoveredDevice));
+                            InterlockedExchange(&g_drv.discoveredCount, static_cast<LONG>(foundCount));
+                            LeaveCriticalSection(&g_drv.lock);
+                        }
                     } else if (evt[0] == HCI_EVT_INQUIRY_COMPLETE) {
                         retryComplete = true;
                         break;
@@ -2890,6 +2936,12 @@ static void RunBluetoothDiscoveryScan() {
     LeaveCriticalSection(&g_drv.lock);
 
     InterlockedExchange(&g_drv.scanning, 0);
+    {
+        u8 pageOnly = 0x02u;
+        u8 postEvt[kHciEvtMaxBytes];
+        u16 postLen = 0;
+        SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &pageOnly, 1, postEvt, postLen, 500);
+    }
     LogInfo("[BT] Escaneo Bluetooth completado. Total dispositivos: %d.", foundCount);
 
     wchar_t toast[96];

@@ -16,7 +16,7 @@ typedef LONG NTSTATUS;
 //   3. X360REMAP   (0x1000000D .. 0x10000010, UID 0xA7553960 + idx)  -> teclado/ratón/HID genéricos USB
 // ============================================================================
 
-#define UNIFIED_PLUGIN_VERSION      "1.3.1"
+#define UNIFIED_PLUGIN_VERSION      "1.3.2"
 #define PLUGIN_THREAD_STACK         0x10000u
 
 #define PICO_CTX_BASE               0x10000005u

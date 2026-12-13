@@ -90,6 +90,7 @@ _Static_assert(sizeof(pico_hub_out_cmd8_t) == 8, "pico_hub_out_cmd8_t debe medir
 bool     tud_pico_hub_ready(void);
 bool     tud_pico_hub_send(const pico_hub_report64_t* report);
 bool     tud_pico_hub_configured(void);
+bool     tud_pico_host_polled_ep_in(void);
 bool     tud_xinput_host_active(void);
 bool     tud_pico_bus_enumerated(void);
 uint32_t tud_pico_last_enum_ms(void);
