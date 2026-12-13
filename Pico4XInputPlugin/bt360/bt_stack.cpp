@@ -196,8 +196,9 @@ BtStack::BtStack() {
     memset(m_newLinkKeyRing, 0, sizeof(m_newLinkKeyRing));
     m_newLinkKeyHead    = 0u;
     m_newLinkKeyTail    = 0u;
-    m_audioProfileMode  = 0;
-    m_bleEnabled        = false;
+    m_audioProfileMode     = 0;
+    m_bleEnabled           = false;
+    m_classicInquiryActive = false;
     g_activeStackForHfp = this;
     ResetHidState();
     Reset();
@@ -453,10 +454,18 @@ void BtStack::BindTransport(const BtStackTransport& transport) {
     hidTr.disconnectAcl      = HidDisconnectAclBridge;
     hidTr.requestAuth        = HidRequestAuthBridge;
     BtHid_BindTransport(hidTr);
-    BleLink_SetTransport(transport.sendHciCmd);
+    BleLink_SetTransport(transport.sendHciCmd, transport.sendHciCmdWait);
     BleHogp_SetTransport(transport.sendHciCmd, BleSendL2capBridge, transport.sendHciCmdWait);
-    if (m_bleEnabled) {
-        BleLink_StartScan();
+    // No lanzar LE_Set_Scan_Enable inmediatamente en BindTransport: deja libre la radio 2.4 GHz
+    // para reconexiones BR/EDR y para HCI_Inquiry; Tick() lo activará si no hay Inquiry ni stream.
+    m_bleRetryMs = 0u;
+}
+
+void BtStack::SetClassicInquiryActive(bool active) {
+    m_classicInquiryActive = active;
+    m_bleRetryMs = 0u;
+    if (active) {
+        BleLink_StopScan();
     }
 }
 
@@ -474,9 +483,8 @@ void BtStack::SetBleEnabled(bool enabled) {
         }
         return;
     }
-    BleLink_SetTransport(m_transport.sendHciCmd);
+    BleLink_SetTransport(m_transport.sendHciCmd, m_transport.sendHciCmdWait);
     BleHogp_SetTransport(m_transport.sendHciCmd, BleSendL2capBridge, m_transport.sendHciCmdWait);
-    BleLink_StartScan();
 }
 
 bool BtStack::SendRfcommL2capPayload(const u8* payload, u16 len) {
@@ -2212,18 +2220,21 @@ void BtStack::Tick(u32 elapsedMs) {
     BleHogp_Tick(elapsedMs);
 
     if (m_bleEnabled) {
-        if (BleHogp_IsConnecting() || BleHogp_IsPadReady()) {
+        if (m_classicInquiryActive) {
+            // Jamás activar LE Scan mientras HCI_Inquiry BR/EDR está escaneando (evita bloqueo RF en CSR/Realtek/Barrot)
             m_bleRetryMs = 0u;
             if (BleLink_IsScanning()) BleLink_StopScan();
-        } else if (m_streamActive) {
-            // No competir con A2DP: el escaneo LE se pausa mientras hay
-            // audio activo y se reanuda al terminar.
+        } else if (BleHogp_IsConnecting() || BleHogp_IsPadReady()) {
+            m_bleRetryMs = 0u;
+            if (BleLink_IsScanning()) BleLink_StopScan();
+        } else if (m_streamActive || m_state != BT_CONN_IDLE) {
+            // No competir con A2DP ni con handshake ACL/AVDTP/HID en curso
             m_bleRetryMs = 0u;
             if (BleLink_IsScanning()) BleLink_StopScan();
         } else {
             m_bleRetryMs += elapsedMs;
             if (!BleHogp_IsReconnectSuppressed() &&
-                !BleLink_IsScanning() && m_bleRetryMs >= 4000u) {
+                !BleLink_IsScanning() && m_bleRetryMs >= 6000u) {
                 m_bleRetryMs = 0u;
                 BleLink_StartScan();
             }

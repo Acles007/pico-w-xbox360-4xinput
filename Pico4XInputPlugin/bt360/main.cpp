@@ -315,42 +315,35 @@ static void UpdateTitleGate() {
         }
     }
     if (titleId == 0u || titleId == s_lastId) return;
+    const bool hadPrevTitle = (s_lastId != 0u);
     s_lastId = titleId;
     InterlockedExchange(&g_currentTitleId, static_cast<LONG>(titleId));
 
     bool excluded = false;
-    bool isNew = false;
     if (g_titleLockInit) {
         EnterCriticalSection(&g_titleLock);
-        // Recargar siempre: si el plugin es residente entre titulos, el Manager
-        // pudo cambiar exceptions.ini mientras el juego no estaba activo.
-        TitleGate_Load();
-        isNew = TitleGate_MarkSeen(titleId);
+        TitleGate_MarkSeen(titleId);
         excluded = TitleGate_IsExcluded(titleId);
-        if (isNew) TitleGate_SaveSeen();
         LeaveCriticalSection(&g_titleLock);
     }
-    // No tocar el dongle BT mientras el titulo nuevo esta arrancando. Sin esto,
-    // el HCI_Reset podia quedarse sin respuesta y congelar el splash de Aurora.
-    if (g_btDriverPtr) {
-        g_btDriverPtr->PauseForTitleChange(12000u);
+    // Pausa breve solo en transiciones reales entre títulos posteriores (no bloquear el arranque inicial en Aurora).
+    if (hadPrevTitle && g_btDriverPtr) {
+        g_btDriverPtr->PauseForTitleChange(3500u);
     }
     Xv_SetTitleEmulationAllowed(!excluded);
-    LogInfo("[TITLE] 0x%08X (nuevo=%d). Emulacion de mando: %s.",
-            titleId, isNew ? 1 : 0, excluded ? "OFF (excepcion)" : "ON");
+    LogInfo("[TITLE] 0x%08X. Emulacion de mando: %s.",
+            titleId, excluded ? "OFF (excepcion)" : "ON");
 }
 
 static void RunAnyLinkMain(void* pluginModuleHandle) {
-    // 1. Detección temprana de unidad. En consolas solo-USB el dispositivo Mass0
-    // puede tardar varios segundos en enumerarse (DashLaunch carga muy temprano);
-    // con solo 1 s se daba "no storage" y el Manager parecía "requerir HDD".
+    // 1. Detección rápida de unidad priorizando Hdd: (el plugin ya arranca escalonado tras 5.5 s)
     bool hasStorage = false;
-    for (int stAttempt = 0; stAttempt < 30 && g_running; ++stAttempt) {
+    for (int stAttempt = 0; stAttempt < 6 && g_running; ++stAttempt) {
         if (ResolveAppsConfigDir(pluginModuleHandle, g_appsDir, sizeof(g_appsDir))) {
             hasStorage = true;
             break;
         }
-        Sleep(200);
+        Sleep(250);
     }
     if (!g_running) {
         return;
@@ -447,23 +440,23 @@ static void RunAnyLinkMain(void* pluginModuleHandle) {
     UsbBtDriver btDriver;
     g_btDriverPtr = &btDriver;
     if (startInAurora) {
-        // El worker no toca el dongle hasta que Aurora termina de arrancar.
-        btDriver.PauseForTitleChange(15000u);
+        // Pausa corta (2.5 s) ya que Bt360_StartMonitor se lanza escalonado tras iniciar Aurora
+        btDriver.PauseForTitleChange(2500u);
     }
     btDriver.BindAudioCapture(&audioCapture);
     // Por defecto desactivado: no se resetean puertos OHCI ajenos.
-    btDriver.SetOhciRescanEnabled(initCfg.btOhciRescan);
+    btDriver.SetOhciRescanEnabled(false);
     btDriver.SetBleEnabled(initCfg.btBleEnabled);
     btDriver.SetAudioQuality(initCfg.audioQuality);
     btDriver.SetAudioLowLatency(initCfg.audioLowLatency != 0u);
-    // Seguridad de arranque: no tocar HCI/USB hasta que pase el logo de Xbox.
+    // Guard de arranque breve para detección en frío rápida en Aurora
     btDriver.SetBootGuard(initCfg.btBootGuard, initCfg.btBootGuardSec);
 
-    // La captura HID se configura ANTES de registrar el driver USBD: asi un
-    // dispositivo presente en el arranque nunca se reclama si esta desactivada.
-    HidUsb_SetEnabled(initCfg.hidEnabled);
-    HidUsb_SetGenericMode(initCfg.hidGeneric);
-    HidUsb_SetKeyboardMouse(initCfg.hidKeyboardMouse);
+    // En modo unificado el HID USB por cable siempre permanece desactivado en BT360
+    // (Pico4XInput + X360REMAP gestionan todos los dispositivos USB HID/XInput).
+    HidUsb_SetEnabled(false);
+    HidUsb_SetGenericMode(false);
+    HidUsb_SetKeyboardMouse(false);
 
     // 3. Registrar driver USBD Bluetooth en kernel
     if (!btDriver.Initialize()) {
@@ -497,11 +490,8 @@ static void RunAnyLinkMain(void* pluginModuleHandle) {
     UsbAudio_SetVolume(initCfg.usbVolume);
     UsbAudio_SetMute(initCfg.usbMuted);
 
-    // HID (mandos/teclado/raton) y mando virtual XInput. Todo fail-closed:
-    // si algo no valida, la consola sigue igual y solo se avisa por el log.
-    // La captura HID se activa AQUI (despues del sondeo BT en frio), nunca
-    // durante la enumeracion inicial del bus.
-    HidUsb_SetEnabled(initCfg.hidEnabled);
+    // HID USB desactivado en BT360 (exclusivo para X360REMAP + Pico4XInput).
+    HidUsb_SetEnabled(false);
     if (initCfg.safeMode) {
         LogInfo("[SAFE] Modo seguro activo: sin trampolines XInput/Guide/Overlay "
                 "ni captura MEC. USB/BT/HID y microfono siguen activos.");
@@ -1029,21 +1019,22 @@ extern "C" unsigned long ANYLINK_IPC_CALL AnyLink360_GetHidStatus(struct AnyLink
 extern "C" unsigned long ANYLINK_IPC_CALL AnyLink360_SetHidOptions(unsigned long mask) {
 #ifdef _XBOX
     __try {
-        HidUsb_SetEnabled((mask & 1u) != 0u);
-        HidUsb_SetGenericMode((mask & 2u) != 0u);
-        HidUsb_SetKeyboardMouse((mask & 4u) != 0u);
+        // En modo unificado HidUsb y Overlay permanecen desactivados en BT360 para cero conflicto con X360REMAP/Pico W
+        HidUsb_SetEnabled(false);
+        HidUsb_SetGenericMode(false);
+        HidUsb_SetKeyboardMouse(false);
         Xv_SetEnabled((mask & 8u) != 0u);
         if (g_cfgLockInit) {
             EnterCriticalSection(&g_cfgLock);
-            g_cfg.hidEnabled       = (mask & 1u) != 0u;
-            g_cfg.hidGeneric       = (mask & 2u) != 0u;
-            g_cfg.hidKeyboardMouse = (mask & 4u) != 0u;
+            g_cfg.hidEnabled       = false;
+            g_cfg.hidGeneric       = false;
+            g_cfg.hidKeyboardMouse = false;
             g_cfg.hidInject        = (mask & 8u) != 0u;
-            g_cfg.overlayEnabled   = (mask & 16u) != 0u;
+            g_cfg.overlayEnabled   = false;
             LeaveCriticalSection(&g_cfgLock);
             InterlockedExchange(&g_saveConfigRequested, 1);
         }
-        Overlay_SetEnabled((mask & 16u) != 0u);
+        Overlay_SetEnabled(false);
         return 1u;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0u;

@@ -75,26 +75,23 @@ void SetDefaultConfig(AnyLinkConfig& cfg) {
     // Xbox termine y el sistema se asiente. Evita cuelgues con auriculares ya
     // encendidos antes de arrancar la consola.
     cfg.btBootGuard = true;
-    cfg.btBootGuardSec = 20;
+    cfg.btBootGuardSec = 6;
     // Audio BT (A2DP) activado por defecto (prueba en XeUnshackle/ABadAvatar).
     cfg.btAudioEnabled = true;
     cfg.btOhciRescan = false; // seguridad: no resetear puertos OHCI ajenos
     cfg.btLastCtrl = 0xFF;
     cfg.btLastPort = 0xFF;
     cfg.btBleEnabled = true; // BLE/HOGP: Xbox Series X|S y mandos LE (escaneo de bajo duty)
-    // Los mandos HID conocidos se capturan por defecto para que funcionen sin
-    // tener que activar nada en el Manager. Teclado/raton y HID desconocido
-    // siguen siendo opt-in para no quitar la entrada nativa.
-    cfg.hidEnabled = true;
+    // En modo unificado el HID por cable lo gestionan Pico4XInput + X360REMAP (desactivado en BT360).
+    cfg.hidEnabled = false;
     cfg.hidGeneric = false;       // HID desconocido: opt-in experimental
     cfg.hidKeyboardMouse = false; // teclado/raton HID: opt-in
-    // Mando virtual XInput: se instala con validacion de estabilidad; si el
-    // hook falla, se retira solo (fail-closed).
+    // Mando virtual XInput para mandos Bluetooth conectados al dongle USB BT:
     cfg.hidInject = true;
     cfg.xinputSafeHooks = true;  // compatible con Stealth Servers por defecto
     cfg.xinputKernelHooks = true; // ruta completa; desactivar en BadUpdate
     cfg.safeMode = false;        // activar solo en consolas con cuelgues de hooks
-    cfg.overlayEnabled = true;    // overlay con combinacion de botones
+    cfg.overlayEnabled = false;   // gestionado via AnyLink 360 Manager en modo unificado
     cfg.language = 0;             // 0 EN por defecto
     cfg.uiTheme = 0;              // verde por defecto
     cfg.managerAdvanced = false;  // interfaz simple por defecto
@@ -248,7 +245,20 @@ bool ResolveAppsConfigDir(void* pluginModuleHandle, char* outDir, int outDirSize
         return false;
     }
 
-    // 1. Prioridad: unidad desde donde se cargó el plugin (ideal para ABadAvatar / XeUnshackle en USB)
+    // 1. SIEMPRE priorizar el Disco Duro interno (Hdd:) primero para coincidir con AnyLink 360 Manager
+    // y evitar escribir en la memoria USB de arranque de ABadAvatar / XeUnshackle (Mass0).
+    if (EnsureSymbolicLinkMounted("Hdd:", "\\Device\\Harddisk0\\Partition1")) {
+        if (TryPrepareAppsDirOnDrive("Hdd:", outDir, outDirSize)) {
+            return true;
+        }
+    }
+    if (EnsureSymbolicLinkMounted("IntMu:", "\\Device\\BuiltInMuSfc")) {
+        if (TryPrepareAppsDirOnDrive("IntMu:", outDir, outDirSize)) {
+            return true;
+        }
+    }
+
+    // 2. Solo si la consola no tiene HDD ni IntMu, usar unidad de carga o fallback USB
     char loadDrive[16] = {0};
     if (ExtractPluginLoadDrive(pluginModuleHandle, loadDrive, sizeof(loadDrive))) {
         if (TryPrepareAppsDirOnDrive(loadDrive, outDir, outDirSize)) {
@@ -256,7 +266,6 @@ bool ResolveAppsConfigDir(void* pluginModuleHandle, char* outDir, int outDirSize
         }
     }
 
-    // 2. Fallback ordenado: Hdd: -> Usb0: -> Usb1: -> IntMu:
     const int count = sizeof(kStorageCandidates) / sizeof(kStorageCandidates[0]);
     for (int i = 0; i < count; ++i) {
         if (EnsureSymbolicLinkMounted(kStorageCandidates[i].driveName, kStorageCandidates[i].devicePath)) {
@@ -270,37 +279,16 @@ bool ResolveAppsConfigDir(void* pluginModuleHandle, char* outDir, int outDirSize
     return false;
 }
 
-bool BootLockExists(const char* appsDir) {
-    if (!appsDir || appsDir[0] == '\0') return false;
-    char lockPath[260];
-    _snprintf(lockPath, sizeof(lockPath), "%s\\boot.lock", appsDir);
-    FILE* f = fopen(lockPath, "r");
-    if (f) {
-        fclose(f);
-        return true;
-    }
+bool BootLockExists(const char* /*appsDir*/) {
+    // En modo unificado no usamos boot.lock en disco para evitar escrituras en arranque y falsos positivos tras reinicio forzado
     return false;
 }
 
-bool CreateBootLock(const char* appsDir) {
-    if (!appsDir || appsDir[0] == '\0') return false;
-    char lockPath[260];
-    _snprintf(lockPath, sizeof(lockPath), "%s\\boot.lock", appsDir);
-    FILE* f = fopen(lockPath, "w");
-    if (f) {
-        fprintf(f, "AnyLink360 boot lock\n");
-        fflush(f);
-        fclose(f);
-        return true;
-    }
-    return false;
+bool CreateBootLock(const char* /*appsDir*/) {
+    return true;
 }
 
-void RemoveBootLock(const char* appsDir) {
-    if (!appsDir || appsDir[0] == '\0') return;
-    char lockPath[260];
-    _snprintf(lockPath, sizeof(lockPath), "%s\\boot.lock", appsDir);
-    remove(lockPath);
+void RemoveBootLock(const char* /*appsDir*/) {
 }
 
 bool ParseBtMacString(const char* macStr, u8 outBdAddr[6]) {

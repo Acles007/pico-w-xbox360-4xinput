@@ -178,6 +178,8 @@ public:
     // BLE experimental (opt-in): escaneo LE. No afecta a BR/EDR si está off.
     void SetBleEnabled(bool enabled);
     bool IsBleEnabled() const { return m_bleEnabled; }
+    void SetClassicInquiryActive(bool active);
+    bool IsClassicInquiryActive() const { return m_classicInquiryActive; }
     void SetStoredLinkKey(const u8 bdAddr[6], const u8 linkKey[16]);
     void SetLocalBdAddr(const u8 bdAddr[6]);
     void ClearStoredLinkKey();
@@ -294,6 +296,7 @@ private:
     BtConnState        m_state;
     bool               m_manualConnect;
     bool               m_bleEnabled;
+    bool               m_classicInquiryActive;
     AvdtpStage         m_avdtpStage;
     BtDiscoveredDevice m_target;
     u16                m_aclHandle;

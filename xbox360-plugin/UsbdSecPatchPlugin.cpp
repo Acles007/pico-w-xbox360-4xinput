@@ -664,127 +664,41 @@ static void ReconcileVirtualBindingsAndFeedback(void) {
     }
 }
 
-extern "C" BOOLEAN __stdcall MmIsAddressValid(PVOID VirtualAddress);
-
-static void ProbeColdBootHubTree(void* hubNode, int depth) {
-    if (!hubNode || depth > 3 || !UsbdGetPortDeviceNode || !UsbdGetDeviceDescriptor || !UsbdResetDevice) {
-        return;
-    }
-    for (DWORD port = 0; port < 8u; ++port) {
-        void* devNode = nullptr;
-        __try {
-            devNode = UsbdGetPortDeviceNode(hubNode, port);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            devNode = nullptr;
-        }
-        if (!devNode || !MmIsAddressValid(devNode)) {
-            continue;
-        }
-        usb_device_descriptor* dd = nullptr;
-        __try {
-            dd = UsbdGetDeviceDescriptor((deviceHandle*)devNode);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            dd = nullptr;
-        }
-        if (!dd || !MmIsAddressValid(dd) || dd->bLength < 18u || dd->bDescriptorType != 1u) {
-            continue;
-        }
-
-        uint16_t vid = bswap16(dd->idVendor);
-        uint16_t pid = bswap16(dd->idProduct);
-
-        // Recorrer hubs USB (0x09) sin resetearlos jamás
-        if (dd->bDeviceClass == 0x09u) {
-            ProbeColdBootHubTree(devNode, depth + 1);
-            continue;
-        }
-
-        // Jamás tocar dispositivos Microsoft (0x045E), Mass Storage (0x08 -> Usb: de ABadAvatar) ni dongles BT (0xE0)
-        if (vid == 0x045Eu || dd->bDeviceClass == 0x08u || dd->bDeviceClass == 0xE0u) {
-            continue;
-        }
-
-        // 1. Si la Raspberry Pi Pico W ya estaba conectada antes de ABadAvatar/xbGuard, re-enumerar quirúrgicamente solo su nodo
-        if (vid == PICO_HUB_USB_VID && pid == PICO_HUB_USB_PID) {
-            if (!g_PicoUsbActive) {
-                __try {
-                    UsbdResetDevice(devNode);
-                } __except (EXCEPTION_EXECUTE_HANDLER) {}
-                Sleep(120);
-            }
-            continue;
-        }
-
-        // 2. Si hay un teclado, ratón o mando HID USB conectado antes del arranque y aún no reclamado por X360REMAP
-        bool isHidCandidate = (dd->bDeviceClass == 0x03u);
-        if (!isHidCandidate && dd->bDeviceClass == 0x00u && UsbdGetInterfaceDescriptor != nullptr) {
-            __try {
-                usb_interface_descriptor* itf = UsbdGetInterfaceDescriptor((deviceHandle*)devNode);
-                if (itf && MmIsAddressValid(itf) && itf->bInterfaceClass == 0x03u) {
-                    isHidCandidate = true;
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        if (isHidCandidate && !X360Remap_IsDeviceClaimed(devNode)) {
-            __try {
-                UsbdResetDevice(devNode);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            Sleep(80);
-        }
-    }
-}
-
-static void ProbeColdBootUsbHidDevices(void) {
-    if (!UsbdGetRootHubDeviceNode || !UsbdGetPortDeviceNode || !UsbdResetDevice) {
-        return;
-    }
-    for (DWORD ctrl = 0; ctrl < 2u; ++ctrl) {
-        void* rootHub = nullptr;
-        __try {
-            rootHub = UsbdGetRootHubDeviceNode(ctrl);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            rootHub = nullptr;
-        }
-        if (rootHub && MmIsAddressValid(rootHub)) {
-            ProbeColdBootHubTree(rootHub, 0);
-        }
-    }
-}
-
-// Hilo de sistema persistente de baja latencia (200 Hz / 5 ms, inmune a cambios de título y xbGuard)
+// Hilo de sistema persistente de baja latencia (escalonado para cero saturación en ABadAvatar USB + Aurora)
 static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
     (void)lpParam;
 
-    // Esperar inicialización base de XAM tras ABadAvatar sin reiniciar Usbd ni desmontar Usb:
-    Sleep(1500);
+    // 1. Dejar que ABadAvatar / XeUnshackle / xbGuard terminen de montar unidades sin saturar CPU ni bus USB
+    Sleep(2200);
     g_XboxReadyForVirtualBind = true;
 
-    // Inicializar X360REMAP fuera de DllMain cuando el sistema de archivos y XAM ya están listos
-    X360Remap_Init();
-
-    // Detectar automáticamente Pico W y teclados/ratones/HID USB ya conectados desde antes del arranque (sin desconectar/conectar)
-    ProbeColdBootUsbHidDevices();
-
-    // Conciliar mandos cada 5 ms mientras se estabiliza el HUD del Dashboard / xbGuard (2.5 s)
-    for (int i = 0; i < 500; i++) {
-        ReconcileVirtualBindingsAndFeedback();
-        Sleep(5);
+    // Conciliar inmediatamente Pico W si ya está conectada (su firmware v1.3.2+ se auto-reenumera limpio si faltó EP IN)
+    for (int i = 0; i < 150; i++) {
+        if (g_PicoUsbActive) {
+            ReconcileVirtualBindingsAndFeedback();
+        }
+        Sleep(10);
     }
 
-    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.3.2 activo", NULL);
+    // 2. Inicializar X360REMAP de forma escalonada (cero escrituras en disco durante el arranque)
+    X360Remap_Init();
+
+    for (int i = 0; i < 180; i++) {
+        if (g_PicoUsbActive) {
+            ReconcileVirtualBindingsAndFeedback();
+        }
+        Sleep(10);
+    }
+
+    // 3. Iniciar monitor de BT360 / AnyLink360 después de que Aurora ya inició (cero colisión con arranque USB)
+    Bt360_StartMonitor(g_UnifiedModuleHandle);
+
+    XNotifyQueueUI(0x22, 0xFF, 2ULL, L"Pico4XInputPlugin v1.3.3 activo", NULL);
     DWORD nextNotifyAllowedTick = GetTickCount() + 2200u;
-    bool secondColdProbeDone = false;
-    DWORD secondColdProbeTick = GetTickCount() + 4500u;
 
     while (true) {
-        ReconcileVirtualBindingsAndFeedback();
-
-        // Segundo barrido quirúrgico a los ~8.5 s por si ABadAvatar o xbGuard demoraron la liberación del bus
-        if (!secondColdProbeDone && (int32_t)(GetTickCount() - secondColdProbeTick) >= 0) {
-            secondColdProbeDone = true;
-            if (!g_PicoUsbActive) {
-                ProbeColdBootUsbHidDevices();
-            }
+        if (g_PicoUsbActive) {
+            ReconcileVirtualBindingsAndFeedback();
         }
 
         if (g_NotifyReadIdx != g_NotifyWriteIdx && (int32_t)(GetTickCount() - nextNotifyAllowedTick) >= 0) {
@@ -795,7 +709,8 @@ static DWORD WINAPI NotificationWorkerThread(LPVOID lpParam) {
             nextNotifyAllowedTick = GetTickCount() + 2400u;
         }
 
-        Sleep(5);
+        // 4 ms (250 Hz) cuando la Pi Pico W está conectada; 25 ms en reposo para cero carga de CPU
+        Sleep(g_PicoUsbActive ? 4 : 25);
     }
     return 0;
 }
@@ -1792,8 +1707,6 @@ static bool InitKernelAndXamHooks(void) {
         if ((*(const DWORD*)0x8011ADF8 & 0xFFFF0000u) == 0x81630000u) {
             HidRemoveDeviceTargetPtr = (void*)0x8011ADF8;
         }
-        *(uint16_t*)0x8176A7C6 = 80;
-        *(uint16_t*)0x8176A7CA = 1500;
     } else if (!g_IsDevkit && XboxKrnlVersion->Build == 17559) {
         if ((*(const DWORD*)0x800D8500 & 0xFFFF0000u) == 0x89430000u) {
             UsbdGetInterfaceDescriptor = (usb_interface_descriptor_func_t)0x800D8500;
@@ -1808,8 +1721,6 @@ static bool InitKernelAndXamHooks(void) {
         if ((*(const DWORD*)0x800E4D28 & 0xFFFF0000u) == 0x81630000u) {
             HidRemoveDeviceTargetPtr = (void*)0x800E4D28;
         }
-        *(uint16_t*)0x816AB7A6 = 80;
-        *(uint16_t*)0x816AB7AA = 1500;
     }
 
     // Desbloquear XNotifyQueueUI desde plugins en segundo plano sin necesitar JRPC2 (compatible también con parches previos de xbGuard)
@@ -1942,7 +1853,6 @@ BOOL APIENTRY DllMain(HANDLE hInstDLL, DWORD dwReason, LPVOID lpReserved) {
         g_UnifiedModuleHandle = hInstDLL;
         ApplyUsbdSecPatch();
         InitKernelAndXamHooks();
-        Bt360_StartMonitor(hInstDLL);
 
         if (hInstDLL) {
             ((LDR_DATA_TABLE_ENTRY*)hInstDLL)->LoadCount = 1;

@@ -15,25 +15,46 @@ extern "C" {
 
 namespace {
 char g_logPath[260] = "";
+bool g_logAllowDiskErrors = false;
 
-void WriteLogLine(const char* level, const char* fmt, va_list args) {
-    if (g_logPath[0] == '\0') {
+// Ring de log en RAM (16 KB, legible por XBDM sin tocar FATX ni USB Mass Storage durante ABadAvatar/Aurora)
+static const unsigned int kRamLogSize = 16384u;
+static char g_ramLogRing[kRamLogSize];
+static volatile LONG g_ramLogHead = 0;
+
+void AppendRamLog(const char* line, size_t len) {
+    if (!line || len == 0) return;
+    LONG pos = InterlockedExchangeAdd(&g_ramLogHead, static_cast<LONG>(len));
+    for (size_t i = 0; i < len; ++i) {
+        g_ramLogRing[(static_cast<unsigned int>(pos) + i) & (kRamLogSize - 1u)] = line[i];
+    }
+}
+
+void WriteLogLine(const char* level, bool isError, const char* fmt, va_list args) {
+    char payload[440];
+    _vsnprintf(payload, sizeof(payload) - 1, fmt, args);
+    payload[sizeof(payload) - 1] = '\0';
+
+    char formatted[512];
+#ifdef _XBOX
+    int n = _snprintf(formatted, sizeof(formatted) - 1, "[%s] [%lu] %s\n",
+                      level, static_cast<unsigned long>(GetTickCount()), payload);
+#else
+    int n = _snprintf(formatted, sizeof(formatted) - 1, "[%s] %s\n", level, payload);
+#endif
+    if (n > 0) {
+        formatted[sizeof(formatted) - 1] = '\0';
+        AppendRamLog(formatted, static_cast<size_t>(n < 511 ? n : 511));
+    }
+
+    // Nunca escribir logs continuos en USB (evita saturar/congelar Mass0 de ABadAvatar y Aurora).
+    // Solo se persisten errores críticos si el directorio reside en disco duro interno (Hdd:).
+    if (!isError || !g_logAllowDiskErrors || g_logPath[0] == '\0') {
         return;
     }
-    char buffer[512];
-    _vsnprintf(buffer, sizeof(buffer), fmt, args);
-    buffer[sizeof(buffer) - 1] = '\0';
-
     FILE* f = fopen(g_logPath, "a");
     if (f) {
-#ifdef _XBOX
-        // Marca de tiempo (ms desde el arranque) para diagnosticar cuelgues:
-        // el ultimo renglon antes de un salto grande senala donde se bloqueo.
-        fprintf(f, "[%s] [%lu] %s\n", level, static_cast<unsigned long>(GetTickCount()), buffer);
-#else
-        fprintf(f, "[%s] %s\n", level, buffer);
-#endif
-        fflush(f);
+        fputs(formatted, f);
         fclose(f);
     }
 }
@@ -45,44 +66,21 @@ void LogInit(const char* logFilePath) {
     }
     _snprintf(g_logPath, sizeof(g_logPath), "%s", logFilePath);
     g_logPath[sizeof(g_logPath) - 1] = '\0';
-
-    // Rotacion: si el log supera 256 KB, se archiva y se empieza uno nuevo.
-    // Asi los diagnosticos actuales nunca se pierden por un archivo gigante.
-    {
-        FILE* probe = fopen(g_logPath, "rb");
-        if (probe) {
-            fseek(probe, 0, SEEK_END);
-            const long size = ftell(probe);
-            fclose(probe);
-            if (size > 262144L) {
-                char oldPath[272];
-                _snprintf(oldPath, sizeof(oldPath) - 1, "%s.old", g_logPath);
-                oldPath[sizeof(oldPath) - 1] = '\0';
-                remove(oldPath);
-                rename(g_logPath, oldPath);
-            }
-        }
-    }
-
-    FILE* f = fopen(g_logPath, "a");
-    if (f) {
-        fprintf(f, "\n=== AnyLink 360 Plugin iniciado (Standalone Retail) ===\n");
-        fflush(f);
-        fclose(f);
-    }
+    // Permitir escritura de errores solo en Hdd: (jamás en Usb0..Usb3 de ABadAvatar)
+    g_logAllowDiskErrors = (_strnicmp(g_logPath, "Hdd", 3) == 0);
 }
 
 void LogInfo(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    WriteLogLine("INFO", fmt, args);
+    WriteLogLine("INFO", false, fmt, args);
     va_end(args);
 }
 
 void LogError(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    WriteLogLine("ERROR", fmt, args);
+    WriteLogLine("ERROR", true, fmt, args);
     va_end(args);
 }
 
@@ -108,7 +106,7 @@ void ShowConsoleNotification(const wchar_t* message) {
                     dst[i] = message[i];
                 }
                 dst[i] = L'\0';
-                pfnNotify(14, 0xFFu, 2, dst, 0);
+                pfnNotify(0x22, 0xFFu, 2, dst, 0);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {

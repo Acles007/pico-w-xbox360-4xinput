@@ -32,7 +32,7 @@
 #include "camera_learn.h" // v1.2.1: camera auto-detection for direct aim (pure logic, tested with g++)
 
 // Detours gestionados por el nucleo unificado (UnifiedRouter.h)
-#define XNOTIFYUI_CUSTOM (XNOTIFYQUEUEUI_TYPE)80
+#define XNOTIFYUI_CUSTOM (XNOTIFYQUEUEUI_TYPE)0x22
 uint16_t swap_endianness_16(uint16_t val) {
 	return (val >> 8) | (val << 8);
 }
@@ -1584,7 +1584,9 @@ bool g_logTruncatedThisBoot = false;
 // meme. Voir la conclusion generale pres de EN_TEST_CONTROL_REQUESTS_BOOT_MOUSE :
 // seule la presence de xbdm.xex (sans meme jrpc2) evite ce gel - prerequis
 // noyau confirme par elimination, hors de portee de notre code.
-#define EN_TEST_DISABLE_DISK_LOG 0
+// En modo unificado mantenemos el log en RAM (g_logBuffer) pero desactivamos las escrituras continuas a disco
+// para no saturar el bus USB/FATX durante ABadAvatar, Aurora ni juegos.
+#define EN_TEST_DISABLE_DISK_LOG 1
 
 void FlushLogBuffer() {
 	int len = g_logBufferLen;
@@ -6337,11 +6339,8 @@ static void MarkPollPhase(int phase) {
 // souvent apres la notification. AddKnownDevice ne renvoie true que si quelque
 // chose a change, donc le fichier n'est reecrit que lorsque c'est utile.
 static void UpdateKnownDevicesFile(uint16_t vid, uint16_t pid, bool isMouse, const char* name, bool isPad = false) {
-	// Un peripherique reel a toujours un VID non nul. Une entree 0000:0000
-	// provient forcement d'un emplacement pas encore renseigne, et polluait la
-	// liste de selection d'un choix fantome impossible a identifier - constate
-	// par l'utilisateur, qui a vu apparaitre trois entrees "0000:0000" sans
-	// savoir laquelle correspondait a sa souris.
+	if (!g_studioActive)
+		return;
 	if (vid == 0 && pid == 0)
 		return;
 
@@ -7602,19 +7601,21 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 				// AddKnownTitleId renvoie false (donc pas de reecriture) si ce
 				// titleId etait deja connu - evite un acces disque a chaque
 				// changement de jeu pour un jeu deja vu.
-				char titlesPath[128];
+				if (g_studioActive) {
+					char titlesPath[128];
 					StudioPath(titlesPath, sizeof(titlesPath), "known_titles.txt");
 					std::ifstream knownIn(titlesPath, std::ios::binary);
-				std::string knownContent((std::istreambuf_iterator<char>(knownIn)), std::istreambuf_iterator<char>());
-				knownIn.close();
-				std::vector<uint32_t> knownTitles = ParseKnownTitleIds(knownContent);
-				if (AddKnownTitleId(&knownTitles, currentTitleId)) {
-					std::ofstream knownOut(titlesPath, std::ios::binary | std::ios::trunc);
-					if (knownOut.is_open()) {
-						std::string serialized = SerializeKnownTitleIds(knownTitles);
-						knownOut.write(serialized.data(), serialized.size());
-					} else {
-						FileLog("Failed to write known_titles.txt for %08x", currentTitleId);
+					std::string knownContent((std::istreambuf_iterator<char>(knownIn)), std::istreambuf_iterator<char>());
+					knownIn.close();
+					std::vector<uint32_t> knownTitles = ParseKnownTitleIds(knownContent);
+					if (AddKnownTitleId(&knownTitles, currentTitleId)) {
+						std::ofstream knownOut(titlesPath, std::ios::binary | std::ios::trunc);
+						if (knownOut.is_open()) {
+							std::string serialized = SerializeKnownTitleIds(knownTitles);
+							knownOut.write(serialized.data(), serialized.size());
+						} else {
+							FileLog("Failed to write known_titles.txt for %08x", currentTitleId);
+						}
 					}
 				}
 			}
@@ -8948,6 +8949,11 @@ int interruptHandler(DWORD deviceHandle, int32_t a2) {
 		driverExtension->deviceHandle->driver->cleanupDone)
 		return 0;
 
+	// Nunca re-encolar sobre cancelación (0xC0000120) o desconexión física (0xC0051011)
+	if ((uint32_t)a2 == 0xC0000120u || (uint32_t)a2 == 0xC0051011u) {
+		g_interruptErrorStops++;
+		return 0;
+	}
 #if EN_TEST_INTERRUPT_STATUS_CHECK
 	if (NT_ERROR(a2)) {
 		g_interruptErrorStops++;
@@ -8960,6 +8966,9 @@ int interruptHandler(DWORD deviceHandle, int32_t a2) {
 		return 0;   // never re-queue after an error
 	}
 #endif
+	if (NT_ERROR(a2) && (uint32_t)a2 != 0xC0050003u) {
+		return UsbdQueueAsyncTransfer(driverExtension->deviceHandle, &driverExtension->interruptTrb);
+	}
 
 	Report* report = (Report*)driverExtension->interruptTrb.buffer;
 
@@ -11080,87 +11089,25 @@ bool initFunctionPointers() {
 	if (isDevkit) {
 		SafeDbgPrint("X360Remap: Running in devkit mode\n");
 		FileLog("Running in devkit mode");
-		UsbdGetInterfaceDescriptor = (usb_interface_descriptor_func_t)0x8010D2D0; // 89 43 ? ? 3D 60 ? ? 89 2D ? ? 39 6B ? ? 55 4A FF 3A 2B 09 ? ? 7D 6A 58 2E ? ? ? ? ? ? ? ? 89 4D ? ? 2B 0A ? ? ? ? ? ? ? ? ? ? 81 4B ? ? 7F 03 50 40 ? ? ? ? ? ? ? ? A1 4B very bad direct signature. XREF sig: 89 63 ? ? 38 A1
-		XamUserBindDeviceCallback = (xam_user_bind_device_callback_func_t)0x817A34B8; // 7C 8B 23 78 7C A4 2B 78 54 CA 06 3F
-		UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x8010E140; // argument to last function call in UsbdDriverEntry
-		UsbdDriverEntry = (usbd_powerdown_notification_func_t)0x8010DE48; // 7D 88 02 A6 ? ? ? ? 94 21 ? ? 3C 80 ? ? 38 A0 
-
-		// Remove two usb related bugchecks to allow reinitialisation of the usb driver
-		*(DWORD*)0x80116298 = 0x48000018;
-		*(DWORD*)0x801132A4 = 0x48000018;
-
-		// DEVKIT only: Remove assertions(Microsoft did not think that we'd come and reset the usb driver, never let them know your next move typa shit)
-		/*
-		*(DWORD*)0x80096B84 = 0x60000000;
-		*(DWORD*)0x80095F6C = 0x60000000;
-		*(DWORD*)0x80116584 = 0x60000000;
-		*(DWORD*)0x80116598 = 0x60000000;
-		*/
-
-		// Prevent double registration of Usbd handlers because the console wont shutdown cleanly otherwise
-		* (DWORD*)0x8010E04C = 0x60000000;
-		*(DWORD*)0x8010E05C = 0x60000000;
+		UsbdGetInterfaceDescriptor = (usb_interface_descriptor_func_t)0x8010D2D0;
+		XamUserBindDeviceCallback = (xam_user_bind_device_callback_func_t)0x817A34B8;
+		UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x8010E140;
+		UsbdDriverEntry = (usbd_powerdown_notification_func_t)0x8010DE48;
 		UsbPhysicalPage = 0x8020A9B8;
-
-		*(uint16_t*)0x8176A7C6 = 80; // Register custom notification type condition
-		XNotifyTimerPtr = (uint16_t*)0x8176a7ca;
 	}
 	else {
 		SafeDbgPrint("X360Remap: Running in retail mode\n");
 		FileLog("Running in retail mode");
-		UsbdGetInterfaceDescriptor = (usb_interface_descriptor_func_t)0x800D8500; // 89 43 ? ? 3D 60 ? ? 39 6B ? ? 55 4A FF 3A 7D 6A 58 2E A1 4B
-		XamUserBindDeviceCallback = (xam_user_bind_device_callback_func_t)0x816D9060; // 7C 8B 23 78 7C A4 2B 78 54 CA 06 3F
-		UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x800D8FC8; // argument to last function call in UsbdDriverEntry
-		UsbdDriverEntry = (usbd_powerdown_notification_func_t)0x800D8D08; // 7D 88 02 A6 ? ? ? ? 94 21 ? ? 3C 80 ? ? 38 A0 
-
-		// Remove two usb related bugchecks to allow reinitialisation of the usb driver
-		*(DWORD*)0x800E05E4 = 0x48000018;
-		*(DWORD*)0x800DD8E0 = 0x48000018;
-
-		// Prevent double registration of Usbd handlers because the console wont shutdown cleanly otherwise
-		*(DWORD*)0x800D8F00 = 0x60000000;
-		*(DWORD*)0x800D8EF0 = 0x60000000;
+		UsbdGetInterfaceDescriptor = (usb_interface_descriptor_func_t)0x800D8500;
+		XamUserBindDeviceCallback = (xam_user_bind_device_callback_func_t)0x816D9060;
+		UsbdPowerDownNotification = (usbd_powerdown_notification_func_t)0x800D8FC8;
+		UsbdDriverEntry = (usbd_powerdown_notification_func_t)0x800D8D08;
 		UsbPhysicalPage = 0x801A8098;
-
-		*(uint16_t*)0x816AB7A6 = 80; // Register custom notification type condition
-		XNotifyTimerPtr = (uint16_t*)0x816ab7aa;
 	}
 
-	*XNotifyTimerPtr = 1500;
-
-	// Patches notification handling to work without JRPC2, Thanks crow!
-	//
-	// VERIFIE ET TRACE depuis le 2026-08-22 (voir g_notifyUiSafe tout en haut
-	// de ce fichier) : ce patch etait applique "au mieux" et son echec passait
-	// totalement inapercu - on continuait ensuite a envoyer des notifications
-	// de type personnalise a un xam.xex qui ne savait pas les traiter. C'est
-	// le suspect principal du gel au branchement d'un peripherique lorsque
-	// jrpc2.xex n'est pas charge.
-	if (NotificationPatchPtr == nullptr) {
-		g_notifyUiSafe = false;
-		FileLog("xam!1183 not found - notifications OFF for safety");
-	} else {
-		short* patchSite = (short*)((uintptr_t)(NotificationPatchPtr) + 48);
-		if (*patchSite == 0x409A) {
-			*patchSite = 0x4800;
-			g_notifyUiSafe = true;
-			FileLog("Notification patch applied (409A -> 4800) - notifications on");
-		} else if (*patchSite == 0x4800) {
-			// Deja patche : soit par nous lors d'un demarrage precedent (les
-			// patchs memoire survivent tant que la console n'est pas eteinte),
-			// soit par jrpc2.xex. Dans les deux cas le systeme est pret.
-			g_notifyUiSafe = true;
-			FileLog("Notification patch already in place - notifications on");
-		} else {
-			// Cas non prevu : on ignore dans quel etat se trouve xam. On
-			// n'ecrit RIEN (patcher a l'aveugle serait pire) et on coupe les
-			// notifications - c'est precisement ce scenario qui gelait la
-			// console au branchement d'une souris ou d'un clavier.
-			g_notifyUiSafe = false;
-			FileLog("Notification patch NOT applicable (bytes=%04x) - notifications OFF for safety",
-				(unsigned int)(unsigned short)*patchSite);
-		}
-	}
+	// En modo unificado NO se escriben parches crudos en .text de xboxkrnl.exe ni xam.xex
+	// (UsbdSecPatchPlugin.cpp ya inicializó XNotifyQueueUI de forma cache-coherent con 0x22).
+	g_notifyUiSafe = Unified_IsNotifyUiSafe();
 
 	return true;
 }
@@ -11275,7 +11222,8 @@ bool X360Remap_Init() {
 			char cfgPath[128];
 			StudioPath(cfgPath, sizeof(cfgPath), "X360Remap.json");
 			if (GetFileAttributesA(cfgPath) == INVALID_FILE_ATTRIBUTES) {
-				g_installIncomplete = true;
+				// En modo unificado X360RemapStudio es opcional (WASD/flechas funcionan plug-and-play)
+				g_installIncomplete = false;
 			} else {
 				g_configUnreadable = true;
 			}
@@ -11377,7 +11325,7 @@ bool X360Remap_Init() {
 		// Sin blackout de 10 s: DO_BOOT_USB_RESET es 0 y la re-enumeracion en frio es quirurgica por nodo,
 		// permitiendo que cualquier teclado/raton conectado en Aurora funcione al instante.
 		g_bootUsbResetInProgress = false;
-		g_bootBlackoutStartedAt = 0;
+		g_bootBlackoutStartedAt = GetTickCount() - 120000u;
 #endif // DO_BOOT_USB_RESET
 
 		g_x360RemapReady = true;
