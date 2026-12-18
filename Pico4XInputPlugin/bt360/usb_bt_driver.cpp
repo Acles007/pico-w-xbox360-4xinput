@@ -290,6 +290,65 @@ struct AclRxSlot {
     u8  data[kAclMaxBytes];
 };
 
+static const int kDiagIntrSampleCap = 8;
+struct BtIntrSample {
+    LONG status;
+    u32  rawLen;
+    u8   hdr[8];
+};
+
+struct BtDiagStats {
+    u8            devClass;
+    u8            devSubClass;
+    u8            devProto;
+    volatile LONG intrCbTotal;
+    volatile LONG intrCbOk;
+    volatile LONG intrCbShort;
+    volatile LONG intrCbErr;
+    volatile LONG intrLastErr;
+    volatile LONG evtPushed;
+    volatile LONG evt01_InqComplete;
+    volatile LONG evt02_InqRes;
+    volatile LONG evt22_InqRssi;
+    volatile LONG evt2F_Eir;
+    volatile LONG evt0E_CmdComp;
+    volatile LONG evt0F_CmdStat;
+    volatile LONG evt3E_LeMeta;
+    volatile LONG evtOther;
+    volatile LONG sampleHead;
+    BtIntrSample  samples[kDiagIntrSampleCap];
+
+    // Resultados de RunHciInitializationSequence
+    u8   initResetSt;
+    u8   initLocalVerSt;
+    u8   initBdAddrSt;
+    u8   initEventMaskLvl;
+    u8   initEventFilterSt;
+    u8   initInqModeReq;
+    u8   initInqModeSt;
+    u8   initSspSt;
+    u8   initBufSizeSt;
+    u8   initLocalNameSt;
+    u8   initScanEnSt;
+
+    // Resultados de RunBluetoothDiscoveryScan
+    u8   scanPass1Mode;
+    u8   scanPass1CmdSt;
+    u8   scanPass1Complete;
+    int  scanPass1Found;
+    u8   scanPass2Mode;
+    u8   scanPass2CmdSt;
+    u8   scanPass2Complete;
+    int  scanPass2Found;
+    u8   scanPass3Mode;
+    u8   scanPass3CmdSt;
+    u8   scanPass3Complete;
+    int  scanPass3Found;
+    u8   scanBleStarted;
+    int  scanBleFound;
+    int  scanTotalFound;
+};
+
 namespace {
 
 static const int kPcmStageCap = 8192;
@@ -493,6 +552,9 @@ struct DriverGlobalState {
     BtAdapterInfo      adapterInfo;
     BtDiscoveredDevice discovered[kMaxBtScanDevices];
     volatile LONG      discoveredCount;
+    bool               eirMaskSupported;
+    u8                 negotiatedInquiryMode;
+    BtDiagStats        diag;
 };
 
 static DriverGlobalState g_drv;
@@ -603,6 +665,17 @@ static int FindOrAddDiscovered(BtDiscoveredDevice* list, int& count, int maxCoun
 // Empuja un evento HCI completo desde DPC al buffer circular SPSC (cero locks ni E/S).
 static void PushHciEventFromDpc(const u8* data, u16 len) {
     if (!data || len < 2 || len > kHciEvtMaxBytes) return;
+    InterlockedIncrement(&g_drv.diag.evtPushed);
+    switch (data[0]) {
+        case HCI_EVT_INQUIRY_COMPLETE:    InterlockedIncrement(&g_drv.diag.evt01_InqComplete); break;
+        case HCI_EVT_INQUIRY_RESULT:      InterlockedIncrement(&g_drv.diag.evt02_InqRes); break;
+        case HCI_EVT_INQUIRY_RESULT_RSSI: InterlockedIncrement(&g_drv.diag.evt22_InqRssi); break;
+        case HCI_EVT_EXT_INQUIRY_RESULT:  InterlockedIncrement(&g_drv.diag.evt2F_Eir); break;
+        case HCI_EVT_COMMAND_COMPLETE:    InterlockedIncrement(&g_drv.diag.evt0E_CmdComp); break;
+        case HCI_EVT_COMMAND_STATUS:      InterlockedIncrement(&g_drv.diag.evt0F_CmdStat); break;
+        case 0x3Eu:                       InterlockedIncrement(&g_drv.diag.evt3E_LeMeta); break;
+        default:                          InterlockedIncrement(&g_drv.diag.evtOther); break;
+    }
     LONG prod = g_drv.evtProd;
     LONG cons = g_drv.evtCons;
     if ((prod - cons) >= kHciEvtRingCap) {
@@ -613,6 +686,117 @@ static void PushHciEventFromDpc(const u8* data, u16 len) {
     memcpy(g_drv.evtRing[slotIdx].data, data, len);
     g_drv.evtRing[slotIdx].len = len;
     InterlockedIncrement(&g_drv.evtProd);
+}
+
+// Telemetría diagnóstica segura SOLO en Hdd: interno (JAMÁS en Usb0..Usb3 / ABadAvatar).
+// Solo se invoca desde hilo pasivo al finalizar HCI Init o Discovery Scan (nunca en DPC ni hot path).
+static void WriteBt360DiagLog(const char* section) {
+    __try {
+        FILE* f = fopen("Hdd:\\Pico4XInput_bt360_diag.log", "a");
+        if (!f) {
+            f = fopen("Hdd1:\\Pico4XInput_bt360_diag.log", "a");
+        }
+        if (!f) {
+            return;
+        }
+        fprintf(f,
+                "=== BT360 DIAG [%s] tick=%lu ===\n"
+                "USB: VID=0x%04X PID=0x%04X cls=0x%02X/%02X/%02X prof=%s dpcTgt=%u dpcRdy=%d\n"
+                "EP: intr=0x%02X(mps=%u,int=%u) bulkIn=0x%02X(mps=%u,h=0x%08X) bulkOut=0x%02X(mps=%u,h=0x%08X)\n"
+                "HCI_INIT: reset=0x%02X ver=0x%02X(hci=0x%02X,rev=0x%04X,lmp=0x%02X,mfg=0x%04X,sub=0x%04X) bd=0x%02X(%s)\n"
+                "HCI_CFG: maskLvl=%u eirMask=%d flt=0x%02X inqMode=0x%02X(st=0x%02X,neg=0x%02X) ssp=0x%02X buf=0x%02X name=0x%02X scanEn=0x%02X\n"
+                "INTR_CB: tot=%ld ok=%ld short=%ld err=%ld lastErr=0x%08X pushed=%ld drop=%ld\n"
+                "EVTS: 01_InqComp=%ld 02_Inq=%ld 22_Rssi=%ld 2F_Eir=%ld 0E_CmdC=%ld 0F_CmdS=%ld 3E_LE=%ld oth=%ld\n",
+                section ? section : "?",
+                static_cast<unsigned long>(GetTickCount()),
+                static_cast<unsigned>(g_drv.adapterInfo.vendorId),
+                static_cast<unsigned>(g_drv.adapterInfo.productId),
+                static_cast<unsigned>(g_drv.diag.devClass),
+                static_cast<unsigned>(g_drv.diag.devSubClass),
+                static_cast<unsigned>(g_drv.diag.devProto),
+                g_drv.adapterInfo.profile.name ? g_drv.adapterInfo.profile.name : "?",
+                static_cast<unsigned>(g_drv.usbdDpcTarget),
+                g_drv.usbCallDpcReady ? 1 : 0,
+                static_cast<unsigned>(g_drv.adapterInfo.intrInAddr),
+                static_cast<unsigned>(g_drv.adapterInfo.intrInMaxPkt),
+                static_cast<unsigned>(g_drv.adapterInfo.intrInInterval),
+                static_cast<unsigned>(g_drv.adapterInfo.bulkInAddr),
+                static_cast<unsigned>(g_drv.adapterInfo.bulkInMaxPkt),
+                static_cast<unsigned>(g_drv.bulkInHandle),
+                static_cast<unsigned>(g_drv.adapterInfo.bulkOutAddr),
+                static_cast<unsigned>(g_drv.adapterInfo.bulkOutMaxPkt),
+                static_cast<unsigned>(g_drv.bulkOutHandle),
+                static_cast<unsigned>(g_drv.diag.initResetSt),
+                static_cast<unsigned>(g_drv.diag.initLocalVerSt),
+                static_cast<unsigned>(g_drv.adapterInfo.hciVersion),
+                static_cast<unsigned>(g_drv.adapterInfo.hciRevision),
+                static_cast<unsigned>(g_drv.adapterInfo.lmpVersion),
+                static_cast<unsigned>(g_drv.adapterInfo.manufacturerId),
+                static_cast<unsigned>(g_drv.adapterInfo.lmpSubversion),
+                static_cast<unsigned>(g_drv.diag.initBdAddrSt),
+                g_drv.adapterInfo.macStr,
+                static_cast<unsigned>(g_drv.diag.initEventMaskLvl),
+                g_drv.eirMaskSupported ? 1 : 0,
+                static_cast<unsigned>(g_drv.diag.initEventFilterSt),
+                static_cast<unsigned>(g_drv.diag.initInqModeReq),
+                static_cast<unsigned>(g_drv.diag.initInqModeSt),
+                static_cast<unsigned>(g_drv.negotiatedInquiryMode),
+                static_cast<unsigned>(g_drv.diag.initSspSt),
+                static_cast<unsigned>(g_drv.diag.initBufSizeSt),
+                static_cast<unsigned>(g_drv.diag.initLocalNameSt),
+                static_cast<unsigned>(g_drv.diag.initScanEnSt),
+                static_cast<long>(g_drv.diag.intrCbTotal),
+                static_cast<long>(g_drv.diag.intrCbOk),
+                static_cast<long>(g_drv.diag.intrCbShort),
+                static_cast<long>(g_drv.diag.intrCbErr),
+                static_cast<unsigned>(g_drv.diag.intrLastErr),
+                static_cast<long>(g_drv.diag.evtPushed),
+                static_cast<long>(g_drv.evtDropped),
+                static_cast<long>(g_drv.diag.evt01_InqComplete),
+                static_cast<long>(g_drv.diag.evt02_InqRes),
+                static_cast<long>(g_drv.diag.evt22_InqRssi),
+                static_cast<long>(g_drv.diag.evt2F_Eir),
+                static_cast<long>(g_drv.diag.evt0E_CmdComp),
+                static_cast<long>(g_drv.diag.evt0F_CmdStat),
+                static_cast<long>(g_drv.diag.evt3E_LeMeta),
+                static_cast<long>(g_drv.diag.evtOther));
+        if (section && strcmp(section, "DISCOVERY_SCAN") == 0) {
+            fprintf(f,
+                    "SCAN: p1(m=%u,st=0x%02X,c=%u,f=%d) p2(m=%u,st=0x%02X,c=%u,f=%d) p3(m=%u,st=0x%02X,c=%u,f=%d) ble(on=%u,f=%d) tot=%d\n",
+                    static_cast<unsigned>(g_drv.diag.scanPass1Mode),
+                    static_cast<unsigned>(g_drv.diag.scanPass1CmdSt),
+                    static_cast<unsigned>(g_drv.diag.scanPass1Complete),
+                    g_drv.diag.scanPass1Found,
+                    static_cast<unsigned>(g_drv.diag.scanPass2Mode),
+                    static_cast<unsigned>(g_drv.diag.scanPass2CmdSt),
+                    static_cast<unsigned>(g_drv.diag.scanPass2Complete),
+                    g_drv.diag.scanPass2Found,
+                    static_cast<unsigned>(g_drv.diag.scanPass3Mode),
+                    static_cast<unsigned>(g_drv.diag.scanPass3CmdSt),
+                    static_cast<unsigned>(g_drv.diag.scanPass3Complete),
+                    g_drv.diag.scanPass3Found,
+                    static_cast<unsigned>(g_drv.diag.scanBleStarted),
+                    g_drv.diag.scanBleFound,
+                    g_drv.diag.scanTotalFound);
+        }
+        LONG sh = InterlockedCompareExchange(&g_drv.diag.sampleHead, 0, 0);
+        int count = (sh < kDiagIntrSampleCap) ? static_cast<int>(sh) : kDiagIntrSampleCap;
+        for (int i = 0; i < count; ++i) {
+            LONG idx = (sh - count + i) & (kDiagIntrSampleCap - 1);
+            const BtIntrSample& s = g_drv.diag.samples[idx];
+            fprintf(f, "  S[%d]: st=0x%08X rawLen=%u hex=%02X %02X %02X %02X %02X %02X %02X %02X\n",
+                    i,
+                    static_cast<unsigned>(s.status),
+                    static_cast<unsigned>(s.rawLen),
+                    static_cast<unsigned>(s.hdr[0]), static_cast<unsigned>(s.hdr[1]),
+                    static_cast<unsigned>(s.hdr[2]), static_cast<unsigned>(s.hdr[3]),
+                    static_cast<unsigned>(s.hdr[4]), static_cast<unsigned>(s.hdr[5]),
+                    static_cast<unsigned>(s.hdr[6]), static_cast<unsigned>(s.hdr[7]));
+        }
+        fflush(f);
+        fclose(f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 static bool PopHciEvent(u8* outData, u16& outLen, u16 cap) {
@@ -981,6 +1165,7 @@ static LONG OnControlCompleteCb(void* /*trb*/, LONG status) {
 
 static LONG OnInterruptCompleteCb(void* /*trb*/, LONG status) {
     InterlockedExchange(&g_drv.intrArmed, 0);
+    InterlockedIncrement(&g_drv.diag.intrCbTotal);
 
     __try {
         if (InterlockedCompareExchange(&g_drv.removing, 0, 0) != 0 ||
@@ -989,7 +1174,13 @@ static LONG OnInterruptCompleteCb(void* /*trb*/, LONG status) {
             return 0;
         }
 
-        if (status == 0 || static_cast<u32>(status) == 0xC0050003u) {
+        const bool isShortPkt = (static_cast<u32>(status) == 0xC0050003u);
+        if (status == 0 || isShortPkt) {
+            if (isShortPkt) {
+                InterlockedIncrement(&g_drv.diag.intrCbShort);
+            } else {
+                InterlockedIncrement(&g_drv.diag.intrCbOk);
+            }
             InterlockedExchange(&g_drv.consecutiveIntrErrors, 0);
 
             u16 maxPkt = g_drv.adapterInfo.intrInMaxPkt;
@@ -999,8 +1190,27 @@ static LONG OnInterruptCompleteCb(void* /*trb*/, LONG status) {
             // Invalidar caché L2 Xenon antes de leer bytes escritos por DMA USB OHCI/EHCI
             UsbDmaSync(g_drv.intrRxChunk, sizeof(g_drv.intrRxChunk));
 
-            size_t rxLen = static_cast<size_t>(g_drv.intrTrb.length);
-            if (rxLen == 0u || rxLen > static_cast<size_t>(maxPkt)) {
+            const u32 rawLen = g_drv.intrTrb.length;
+            {
+                LONG sIdx = (InterlockedIncrement(&g_drv.diag.sampleHead) - 1) & (kDiagIntrSampleCap - 1);
+                g_drv.diag.samples[sIdx].status = status;
+                g_drv.diag.samples[sIdx].rawLen = rawLen;
+                memcpy(g_drv.diag.samples[sIdx].hdr, g_drv.intrRxChunk, 8);
+            }
+
+            size_t rxLen = static_cast<size_t>(rawLen);
+            if (rawLen == 0u) {
+                // En OHCI Xbox 360:
+                // - status == 0xC0050003 + rawLen == 0 es un ZLP puro -> NO inflar a maxPkt (corrompería evtAccum).
+                // - status == 0 + rawLen == 0 puede ser un paquete lleno de maxPkt bytes (bytesRemaining == 0).
+                if (isShortPkt) {
+                    rxLen = 0u;
+                } else if (g_drv.evtAccumLen > 0u || g_drv.intrRxChunk[0] != 0x00u) {
+                    rxLen = static_cast<size_t>(maxPkt);
+                } else {
+                    rxLen = 0u;
+                }
+            } else if (rxLen > static_cast<size_t>(maxPkt)) {
                 rxLen = static_cast<size_t>(maxPkt);
             }
 
@@ -1043,6 +1253,8 @@ static LONG OnInterruptCompleteCb(void* /*trb*/, LONG status) {
             }
             SubmitInterruptInFromDpc();
         } else {
+            InterlockedIncrement(&g_drv.diag.intrCbErr);
+            InterlockedExchange(&g_drv.diag.intrLastErr, status);
             g_drv.evtAccumLen = 0u;
             if (status != static_cast<LONG>(0xC0000120L) &&
                 static_cast<u32>(status) != 0xC0051011u) {
@@ -1331,6 +1543,12 @@ static bool AttachUsbDeviceInternal(void* device, bool fromUsbdAddDevice) {
         InterlockedExchange(&g_drv.bulkOutPending, 0);
 
         memset(&g_drv.adapterInfo, 0, sizeof(g_drv.adapterInfo));
+        memset(&g_drv.diag, 0, sizeof(g_drv.diag));
+        g_drv.diag.devClass              = dd->bDeviceClass;
+        g_drv.diag.devSubClass           = dd->bDeviceSubClass;
+        g_drv.diag.devProto              = dd->bDeviceProtocol;
+        g_drv.eirMaskSupported           = false;
+        g_drv.negotiatedInquiryMode      = 0x00u;
         g_drv.adapterInfo.driverRegistered = (InterlockedCompareExchange(&g_drv.driverRegistered, 0, 0) != 0);
         g_drv.adapterInfo.usbAttached      = true;
         g_drv.adapterInfo.hciReady         = false;
@@ -2309,19 +2527,37 @@ static bool RunHciInitializationSequence() {
     u8 evt[kHciEvtMaxBytes];
     u16 evtLen = 0;
 
+    g_drv.diag.initResetSt       = 0xFFu;
+    g_drv.diag.initLocalVerSt    = 0xFFu;
+    g_drv.diag.initBdAddrSt      = 0xFFu;
+    g_drv.diag.initEventMaskLvl  = 0u;
+    g_drv.diag.initEventFilterSt = 0xFFu;
+    g_drv.diag.initInqModeReq    = 0xFFu;
+    g_drv.diag.initInqModeSt     = 0xFFu;
+    g_drv.diag.initSspSt         = 0xFFu;
+    g_drv.diag.initBufSizeSt     = 0xFFu;
+    g_drv.diag.initLocalNameSt   = 0xFFu;
+    g_drv.diag.initScanEnSt      = 0xFFu;
+    g_drv.eirMaskSupported       = false;
+    g_drv.negotiatedInquiryMode  = 0x00u;
+
     // a) HCI_Reset (0x0C03) con reintentos seguros para clones CSR 4.0
     bool resetOk = false;
     for (int attempt = 0; attempt < 3 && !resetOk; ++attempt) {
         if (SendHciCommandAndWaitComplete(HCI_OP_RESET_CTRL, NULL, 0, evt, evtLen, 1500)) {
-            if (evtLen >= 6 && evt[5] == 0x00u) {
-                resetOk = true;
-                break;
+            if (evtLen >= 6) {
+                g_drv.diag.initResetSt = evt[5];
+                if (evt[5] == 0x00u) {
+                    resetOk = true;
+                    break;
+                }
             }
         }
         Sleep(100);
     }
     if (!resetOk) {
         LogError("[BT] HCI_Reset (0x0C03) sin respuesta.");
+        WriteBt360DiagLog("HCI_INIT_RESET_FAIL");
         ShowConsoleNotification(LT(LT_BT_ERROR_GENERIC));
         return false;
     }
@@ -2329,124 +2565,174 @@ static bool RunHciInitializationSequence() {
 
     // b) HCI_Read_Local_Version_Information (0x1001)
     if (SendHciCommandAndWaitComplete(HCI_OP_READ_LOCAL_VER, NULL, 0, evt, evtLen, 1200) &&
-        evtLen >= 14 && evt[5] == 0x00u) {
-        u8  hciVer   = evt[6];
-        u16 hciRev   = BT_READ_LE16(&evt[7]);
-        u8  lmpVer   = evt[9];
-        u16 mfgId    = BT_READ_LE16(&evt[10]);
-        u16 lmpSub   = BT_READ_LE16(&evt[12]);
+        evtLen >= 6) {
+        g_drv.diag.initLocalVerSt = evt[5];
+        if (evtLen >= 14 && evt[5] == 0x00u) {
+            u8  hciVer   = evt[6];
+            u16 hciRev   = BT_READ_LE16(&evt[7]);
+            u8  lmpVer   = evt[9];
+            u16 mfgId    = BT_READ_LE16(&evt[10]);
+            u16 lmpSub   = BT_READ_LE16(&evt[12]);
 
-        EnterCriticalSection(&g_drv.lock);
-        g_drv.adapterInfo.hciVersion     = hciVer;
-        g_drv.adapterInfo.hciRevision    = hciRev;
-        g_drv.adapterInfo.lmpVersion     = lmpVer;
-        g_drv.adapterInfo.manufacturerId = mfgId;
-        g_drv.adapterInfo.lmpSubversion  = lmpSub;
-        _snprintf(g_drv.adapterInfo.hciVersionStr, sizeof(g_drv.adapterInfo.hciVersionStr),
-                  "%s", HciVersionToString(hciVer));
-        g_drv.adapterInfo.hciVersionStr[sizeof(g_drv.adapterInfo.hciVersionStr) - 1] = '\0';
-        LeaveCriticalSection(&g_drv.lock);
+            EnterCriticalSection(&g_drv.lock);
+            g_drv.adapterInfo.hciVersion     = hciVer;
+            g_drv.adapterInfo.hciRevision    = hciRev;
+            g_drv.adapterInfo.lmpVersion     = lmpVer;
+            g_drv.adapterInfo.manufacturerId = mfgId;
+            g_drv.adapterInfo.lmpSubversion  = lmpSub;
+            _snprintf(g_drv.adapterInfo.hciVersionStr, sizeof(g_drv.adapterInfo.hciVersionStr),
+                      "%s", HciVersionToString(hciVer));
+            g_drv.adapterInfo.hciVersionStr[sizeof(g_drv.adapterInfo.hciVersionStr) - 1] = '\0';
+            LeaveCriticalSection(&g_drv.lock);
 
-        LogInfo("[BT] HCI Version: %s (0x%02X rev 0x%04X) | Manufacturer: 0x%04X",
-                HciVersionToString(hciVer),
-                static_cast<unsigned>(hciVer),
-                static_cast<unsigned>(hciRev),
-                static_cast<unsigned>(mfgId));
+            LogInfo("[BT] HCI Version: %s (0x%02X rev 0x%04X) | Manufacturer: 0x%04X",
+                    HciVersionToString(hciVer),
+                    static_cast<unsigned>(hciVer),
+                    static_cast<unsigned>(hciRev),
+                    static_cast<unsigned>(mfgId));
+        }
     } else {
         LogError("[BT] HCI_Read_Local_Version_Information (0x1001) fallo.");
     }
 
     // c) HCI_Read_BD_ADDR (0x1009)
     if (SendHciCommandAndWaitComplete(HCI_OP_READ_BD_ADDR_CTRL, NULL, 0, evt, evtLen, 1200) &&
-        evtLen >= 12 && evt[5] == 0x00u) {
-        char macStr[18];
-        FormatBtMac(&evt[6], macStr);
+        evtLen >= 6) {
+        g_drv.diag.initBdAddrSt = evt[5];
+        if (evtLen >= 12 && evt[5] == 0x00u) {
+            char macStr[18];
+            FormatBtMac(&evt[6], macStr);
 
-        EnterCriticalSection(&g_drv.lock);
-        memcpy(g_drv.adapterInfo.bdAddr, &evt[6], 6);
-        g_drv.btStack.SetLocalBdAddr(g_drv.adapterInfo.bdAddr);
-        _snprintf(g_drv.adapterInfo.macStr, sizeof(g_drv.adapterInfo.macStr), "%s", macStr);
-        g_drv.adapterInfo.macStr[17] = '\0';
-        LeaveCriticalSection(&g_drv.lock);
+            EnterCriticalSection(&g_drv.lock);
+            memcpy(g_drv.adapterInfo.bdAddr, &evt[6], 6);
+            g_drv.btStack.SetLocalBdAddr(g_drv.adapterInfo.bdAddr);
+            _snprintf(g_drv.adapterInfo.macStr, sizeof(g_drv.adapterInfo.macStr), "%s", macStr);
+            g_drv.adapterInfo.macStr[17] = '\0';
+            LeaveCriticalSection(&g_drv.lock);
 
-        LogInfo("[BT] MAC del adaptador: %s", macStr);
+            LogInfo("[BT] MAC del adaptador: %s", macStr);
+        }
     } else {
         LogError("[BT] HCI_Read_BD_ADDR (0x1009) fallo.");
     }
 
-    // d1) HCI_Set_Event_Mask (0x0C01) - 3 niveles de compatibilidad (BT 4/5 EIR+LE -> BT 2.1 EIR -> BT 1.2/2.0 Legacy)
-    static const u8 kFullEventMask[8]   = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0xBFu, 0x3Du };
-    static const u8 kBasicEventMask[8]  = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0x00u, 0x00u };
-    static const u8 kLegacyEventMask[8] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x1Fu, 0x00u, 0x00u };
+    // d1) HCI_Set_Event_Mask (0x0C01) - 4 niveles de compatibilidad:
+    //   1: BT 4/5 EIR+SSP+LE Meta
+    //   2: BT 2.1/4.0 BR/EDR+EIR+SSP sin LE Meta
+    //   3: BT 2.1 BR/EDR+EIR+RSSI básico (bit 46 = 0x40 en byte 5 habilitado)
+    //   4: BT 1.2/2.0 Legacy (SIN EIR 0x2F: eirMaskSupported queda en false)
+    static const u8 kFullEventMask[8]     = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0xBFu, 0x3Du };
+    static const u8 kBredrEirEventMask[8] = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0xBFu, 0x1Du };
+    static const u8 kBasicEventMask[8]    = { 0xFFu, 0xFFu, 0xFBu, 0xFFu, 0x07u, 0xF8u, 0x00u, 0x00u };
+    static const u8 kLegacyEventMask[8]   = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x1Fu, 0x00u, 0x00u };
     bool maskOk = false;
     if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kFullEventMask, 8, evt, evtLen, 1200) &&
         evtLen >= 6 && evt[5] == 0x00u) {
         maskOk = true;
+        g_drv.diag.initEventMaskLvl = 1u;
+        g_drv.eirMaskSupported = true;
+    } else if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kBredrEirEventMask, 8, evt, evtLen, 1200) &&
+               evtLen >= 6 && evt[5] == 0x00u) {
+        maskOk = true;
+        g_drv.diag.initEventMaskLvl = 2u;
+        g_drv.eirMaskSupported = true;
     } else if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kBasicEventMask, 8, evt, evtLen, 1200) &&
                evtLen >= 6 && evt[5] == 0x00u) {
         maskOk = true;
+        g_drv.diag.initEventMaskLvl = 3u;
+        g_drv.eirMaskSupported = true;
     } else if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_MASK, kLegacyEventMask, 8, evt, evtLen, 1200) &&
                evtLen >= 6 && evt[5] == 0x00u) {
         maskOk = true;
+        g_drv.diag.initEventMaskLvl = 4u;
+        g_drv.eirMaskSupported = false;
     }
-    LogInfo("[BT] HCI_Set_Event_Mask (0x0C01): %s.", maskOk ? "OK" : "fallback por defecto");
+    LogInfo("[BT] HCI_Set_Event_Mask (0x0C01): %s (lvl=%u, eir=%d).",
+            maskOk ? "OK" : "fallback por defecto",
+            static_cast<unsigned>(g_drv.diag.initEventMaskLvl),
+            g_drv.eirMaskSupported ? 1 : 0);
 
     // d2) HCI_Set_Event_Filter (0x0C05) = { 0x00 } (limpiar todos los filtros)
     u8 filterClear = 0x00u;
     bool filterOk = false;
     if (SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_FILTER, &filterClear, 1, evt, evtLen, 1200) &&
-        evtLen >= 6 && evt[5] == 0x00u) {
-        filterOk = true;
+        evtLen >= 6) {
+        g_drv.diag.initEventFilterSt = evt[5];
+        filterOk = (evt[5] == 0x00u);
     }
     LogInfo("[BT] HCI_Set_Event_Filter (0x0C05, 0x00): %s.", filterOk ? "OK" : "omitido");
 
-    // d3) HCI_Write_Inquiry_Mode (0x0C45): preferir EIR (0x02) para bocinas/mandos modernos, con fallback RSSI (0x01) y Standard (0x00)
-    u8 inqMode = 0x02u;
+    // d3) HCI_Write_Inquiry_Mode (0x0C45): solo pedir EIR (0x02) si la Event Mask habilitó bit 46 (0x2F);
+    // de lo contrario negociar RSSI (0x01) -> Standard (0x00) para evitar eventos 0x2F silenciados.
+    u8 inqMode = g_drv.eirMaskSupported ? 0x02u : 0x01u;
     bool inqModeOk = false;
+    g_drv.diag.initInqModeReq = inqMode;
     if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
-        evtLen >= 6 && evt[5] == 0x00u) {
-        inqModeOk = true;
-    } else {
+        evtLen >= 6) {
+        g_drv.diag.initInqModeSt = evt[5];
+        if (evt[5] == 0x00u) {
+            inqModeOk = true;
+        }
+    }
+    if (!inqModeOk && inqMode == 0x02u) {
         inqMode = 0x01u;
         if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
-            evtLen >= 6 && evt[5] == 0x00u) {
-            inqModeOk = true;
-        } else {
-            inqMode = 0x00u;
-            if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
-                evtLen >= 6 && evt[5] == 0x00u) {
+            evtLen >= 6) {
+            g_drv.diag.initInqModeSt = evt[5];
+            if (evt[5] == 0x00u) {
                 inqModeOk = true;
             }
         }
     }
+    if (!inqModeOk) {
+        inqMode = 0x00u;
+        if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, evt, evtLen, 1200) &&
+            evtLen >= 6) {
+            g_drv.diag.initInqModeSt = evt[5];
+            if (evt[5] == 0x00u) {
+                inqModeOk = true;
+            }
+        }
+    }
+    g_drv.negotiatedInquiryMode = inqModeOk ? inqMode : 0x00u;
     LogInfo("[BT] HCI_Write_Inquiry_Mode (0x0C45, modo=0x%02X): %s.",
-            static_cast<unsigned>(inqMode),
+            static_cast<unsigned>(g_drv.negotiatedInquiryMode),
             inqModeOk ? "OK" : "omitido (estandar por defecto)");
 
     // d4) HCI_Write_Simple_Pairing_Mode (0x0C56) = 0x01 (base Fase 2.3 Just-Works)
     u8 sspMode = 0x01u;
-    bool sspOk = (SendHciCommandAndWaitComplete(HCI_OP_WRITE_SSP_MODE, &sspMode, 1, evt, evtLen, 1000) &&
-                  evtLen >= 6 && evt[5] == 0x00u);
+    bool sspOk = false;
+    if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_SSP_MODE, &sspMode, 1, evt, evtLen, 1000) &&
+        evtLen >= 6) {
+        g_drv.diag.initSspSt = evt[5];
+        sspOk = (evt[5] == 0x00u);
+    }
     LogInfo("[BT] HCI_Write_Simple_Pairing_Mode (0x0C56): %s.", sspOk ? "OK" : "PIN legacy");
 
     // d5) HCI_Read_Buffer_Size (0x1005) -> MTU ACL y créditos del controlador USB
     u16 ctrlAclLen = 256u;
     u16 ctrlAclNum = 6u;
     if (SendHciCommandAndWaitComplete(HCI_OP_READ_BUFFER_SIZE, NULL, 0, evt, evtLen, 1000) &&
-        evtLen >= 13 && evt[5] == 0x00u) {
-        u16 reportedLen = BT_READ_LE16(&evt[6]);
-        u16 reportedNum = BT_READ_LE16(&evt[9]);
-        if (reportedLen >= 64u) ctrlAclLen = reportedLen;
-        if (reportedNum >= 2u)  ctrlAclNum = reportedNum;
-        LogInfo("[BT] HCI Buffer Size: ACL=%uB x %u pkts",
-                static_cast<unsigned>(ctrlAclLen), static_cast<unsigned>(ctrlAclNum));
+        evtLen >= 6) {
+        g_drv.diag.initBufSizeSt = evt[5];
+        if (evtLen >= 13 && evt[5] == 0x00u) {
+            u16 reportedLen = BT_READ_LE16(&evt[6]);
+            u16 reportedNum = BT_READ_LE16(&evt[9]);
+            if (reportedLen >= 64u) ctrlAclLen = reportedLen;
+            if (reportedNum >= 2u)  ctrlAclNum = reportedNum;
+            LogInfo("[BT] HCI Buffer Size: ACL=%uB x %u pkts",
+                    static_cast<unsigned>(ctrlAclLen), static_cast<unsigned>(ctrlAclNum));
+        }
     }
 
-    // d6) Nombre local, Class of Device (Audio Source), Link Policy (solo Role Switch, sin Sniff/Hold/Park) y Page Scan
+    // d6) Nombre local, Class of Device (Audio Source), Link Policy (Role Switch + Sniff) y Page Scan
     u8 localName[248];
     memset(localName, 0, sizeof(localName));
     memcpy(localName, "AnyLink 360", 11);
-    SendHciCommandAndWaitComplete(HCI_OP_WRITE_LOCAL_NAME, localName, 248, evt, evtLen, 1000);
+    if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_LOCAL_NAME, localName, 248, evt, evtLen, 1000) &&
+        evtLen >= 6) {
+        g_drv.diag.initLocalNameSt = evt[5];
+    }
 
     static const u8 kAudioSrcCod[3] = { 0x04u, 0x01u, 0x08u };
     SendHciCommandAndWaitComplete(HCI_OP_WRITE_CLASS_OF_DEVICE, kAudioSrcCod, 3, evt, evtLen, 800);
@@ -2460,7 +2746,10 @@ static bool RunHciInitializationSequence() {
     SendHciCommandAndWaitComplete(0x0C18u, kPageTimeout, 2, evt, evtLen, 800);
 
     u8 scanEn = 0x02u; // Page Scan habilitado
-    SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &scanEn, 1, evt, evtLen, 800);
+    if (SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &scanEn, 1, evt, evtLen, 800) &&
+        evtLen >= 6) {
+        g_drv.diag.initScanEnSt = evt[5];
+    }
 
     BtStackTransport transport;
     transport.sendHciCmd  = StackSendHciCmdBridge;
@@ -2482,6 +2771,7 @@ static bool RunHciInitializationSequence() {
     InterlockedExchange(&g_drv.stage, USB_STAGE_READY);
     InterlockedExchange(&g_drv.adapterChangedForUi, 1);
 
+    WriteBt360DiagLog("HCI_INIT_OK");
     LogInfo("[BT] Adaptador listo para escaneo y enlace Bluetooth.");
     ShowConsoleNotification(LT(LT_BT_ADAPTER_READY));
     return true;
@@ -2490,29 +2780,40 @@ static bool RunHciInitializationSequence() {
 static void ParseInquiryEvent(const u8* evt, u16 len, BtDiscoveredDevice* list, int& count) {
     if (!evt || len < 3) return;
     if (evt[0] == HCI_EVT_INQUIRY_RESULT) {
-        u8 num = evt[2];
-        for (u8 i = 0; i < num; ++i) {
-            u16 off = static_cast<u16>(3u + static_cast<u16>(i) * 14u);
-            if (off + 14u > len) break;
-            int idx = FindOrAddDiscovered(list, count, kMaxBtScanDevices, &evt[off]);
+        // Bluetooth Core Spec 7.7.2: arrays paralelos (SoA) por num respuestas:
+        // BD_ADDR[6*N], PSRM[N], Res1[N], Res2[N], CoD[3*N], ClkOff[2*N] -> total 3 + 14*N
+        const u16 num = evt[2];
+        if (num == 0u || static_cast<u16>(3u + num * 14u) > len) return;
+        for (u16 i = 0; i < num; ++i) {
+            const u16 bdOff  = static_cast<u16>(3u + i * 6u);
+            const u16 psOff  = static_cast<u16>(3u + num * 6u + i);
+            const u16 codOff = static_cast<u16>(3u + num * 9u + i * 3u);
+            const u16 clkOff = static_cast<u16>(3u + num * 12u + i * 2u);
+            int idx = FindOrAddDiscovered(list, count, kMaxBtScanDevices, &evt[bdOff]);
             if (idx >= 0) {
-                list[idx].pageScanRepMode = evt[off + 6];
-                list[idx].classOfDevice   = BT_READ_LE24(&evt[off + 9]);
-                list[idx].clockOffset     = BT_READ_LE16(&evt[off + 12]);
+                list[idx].pageScanRepMode = evt[psOff];
+                list[idx].classOfDevice   = BT_READ_LE24(&evt[codOff]);
+                list[idx].clockOffset     = BT_READ_LE16(&evt[clkOff]);
                 list[idx].isAudioDevice   = IsAudioClassOfDevice(list[idx].classOfDevice);
             }
         }
     } else if (evt[0] == HCI_EVT_INQUIRY_RESULT_RSSI) {
-        u8 num = evt[2];
-        for (u8 i = 0; i < num; ++i) {
-            u16 off = static_cast<u16>(3u + static_cast<u16>(i) * 14u);
-            if (off + 14u > len) break;
-            int idx = FindOrAddDiscovered(list, count, kMaxBtScanDevices, &evt[off]);
+        // Bluetooth Core Spec 7.7.33: arrays paralelos (SoA) por num respuestas:
+        // BD_ADDR[6*N], PSRM[N], Res[N], CoD[3*N], ClkOff[2*N], RSSI[N] -> total 3 + 14*N
+        const u16 num = evt[2];
+        if (num == 0u || static_cast<u16>(3u + num * 14u) > len) return;
+        for (u16 i = 0; i < num; ++i) {
+            const u16 bdOff   = static_cast<u16>(3u + i * 6u);
+            const u16 psOff   = static_cast<u16>(3u + num * 6u + i);
+            const u16 codOff  = static_cast<u16>(3u + num * 8u + i * 3u);
+            const u16 clkOff  = static_cast<u16>(3u + num * 11u + i * 2u);
+            const u16 rssiOff = static_cast<u16>(3u + num * 13u + i);
+            int idx = FindOrAddDiscovered(list, count, kMaxBtScanDevices, &evt[bdOff]);
             if (idx >= 0) {
-                list[idx].pageScanRepMode = evt[off + 6];
-                list[idx].classOfDevice   = BT_READ_LE24(&evt[off + 8]);
-                list[idx].clockOffset     = BT_READ_LE16(&evt[off + 11]);
-                list[idx].rssi            = static_cast<signed char>(evt[off + 13]);
+                list[idx].pageScanRepMode = evt[psOff];
+                list[idx].classOfDevice   = BT_READ_LE24(&evt[codOff]);
+                list[idx].clockOffset     = BT_READ_LE16(&evt[clkOff]);
+                list[idx].rssi            = static_cast<signed char>(evt[rssiOff]);
                 list[idx].hasRssi         = true;
                 list[idx].isAudioDevice   = IsAudioClassOfDevice(list[idx].classOfDevice);
             }
@@ -2604,90 +2905,39 @@ static bool ResolveRemoteDeviceName(BtDiscoveredDevice& dev) {
     return false;
 }
 
-static void RunBluetoothDiscoveryScan() {
-    InterlockedExchange(&g_drv.scanCancelRequested, 0);
-    // Detener cualquier escaneo BLE para dar 100% de la radio 2.4 GHz al HCI_Inquiry BR/EDR
-    g_drv.btStack.SetClassicInquiryActive(true);
+static bool RunSingleInquiryPass(
+    u8 inqMode,
+    u8 inquiryLenUnits,
+    DWORD maxWaitMs,
+    BtDiscoveredDevice* found,
+    int& foundCount,
+    u8& outCmdStatus,
+    bool& outCompleted
+) {
+    outCmdStatus = 0xFFu;
+    outCompleted = false;
 
-    // Asegurar pipes Interrupt IN (EP 0x81) y Bulk IN activos en el dominio DPC CPU 2 antes de Inquiry
-    if (InterlockedCompareExchange(&g_drv.intrArmed, 0, 0) == 0) {
-        InterlockedExchange(&g_drv.consecutiveIntrErrors, 0);
-        PostUsbDpcCallFromPassive(USB_DPC_OP_REARM_INTR, NULL, NULL);
-        Sleep(80);
-    }
-    if (g_drv.bulkInHandle != 0 && InterlockedCompareExchange(&g_drv.bulkInArmed, 0, 0) == 0) {
-        InterlockedExchange(&g_drv.consecutiveBulkInErrors, 0);
-        PostUsbDpcCallFromPassive(USB_DPC_OP_REARM_BULK, NULL, NULL);
-    }
-
-    // Si un escaneo previo expiró sin Inquiry Complete (0x01), cancelar limpiamente antes de relanzar
-    if (InterlockedExchange(&g_drv.lastInquiryTimedOut, 0) != 0) {
-        u8 cancelEvt[kHciEvtMaxBytes];
-        u16 cancelLen = 0;
-        SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, cancelEvt, cancelLen, 900);
-        Sleep(50);
-    }
-
+    u8 modeEvt[kHciEvtMaxBytes];
+    u16 modeLen = 0;
+    SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, modeEvt, modeLen, 700);
     FlushHciEvents();
 
-    // Limpiar filtros, desactivar Inquiry Scan local (evita auto-colisión RF durante Inquiry maestro)
-    // y asegurar modo EIR (0x02, con fallback 0x01/0x00) para bocinas como UE Wonderboom 2 y mandos BT.
-    {
-        u8 flt = 0x00u;
-        u8 scanOff = 0x00u;
-        u8 inqMode = 0x02u;
-        u8 preEvt[kHciEvtMaxBytes];
-        u16 preLen = 0;
-        SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_FILTER, &flt, 1, preEvt, preLen, 600);
-        SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &scanOff, 1, preEvt, preLen, 600);
-        if (!SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, preEvt, preLen, 600) ||
-            preLen < 6 || preEvt[5] != 0x00u) {
-            inqMode = 0x01u;
-            if (!SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, preEvt, preLen, 600) ||
-                preLen < 6 || preEvt[5] != 0x00u) {
-                inqMode = 0x00u;
-                SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &inqMode, 1, preEvt, preLen, 600);
-            }
-        }
-    }
-
-    EnterCriticalSection(&g_drv.lock);
-    InterlockedExchange(&g_drv.discoveredCount, 0);
-    memset(g_drv.discovered, 0, sizeof(g_drv.discovered));
-    LeaveCriticalSection(&g_drv.lock);
-
-    LogInfo("[BT] Iniciando escaneo Bluetooth (HCI_Inquiry ~10.24s, EIR/RSSI, max %d disp)...", kMaxBtScanDevices);
-
-    // HCI_Inquiry (0x0401): GIAC LAP 0x9E8B33 en LE {0x33,0x8B,0x9E}, duracion 0x08 (10.24s), respuestas ilimitadas 0x00
-    static const u8 kInquiryParams[5] = { 0x33u, 0x8Bu, 0x9Eu, 0x08u, 0x00u };
-    u8 cmdStatus = 0xFFu;
-    if (!SendHciCommandAndWaitStatus(HCI_OP_INQUIRY_REQ, kInquiryParams, sizeof(kInquiryParams), &cmdStatus, 1800) ||
-        cmdStatus != 0x00u) {
-        u8 retryCancelEvt[kHciEvtMaxBytes];
-        u16 retryCancelLen = 0;
-        SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, retryCancelEvt, retryCancelLen, 700);
+    const u8 params[5] = { 0x33u, 0x8Bu, 0x9Eu, inquiryLenUnits, 0x00u };
+    if (!SendHciCommandAndWaitStatus(HCI_OP_INQUIRY_REQ, params, sizeof(params), &outCmdStatus, 1800) ||
+        outCmdStatus != 0x00u) {
+        u8 cancelEvt[kHciEvtMaxBytes];
+        u16 cancelLen = 0;
+        SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, cancelEvt, cancelLen, 700);
         FlushHciEvents();
-        cmdStatus = 0xFFu;
-        if (!SendHciCommandAndWaitStatus(HCI_OP_INQUIRY_REQ, kInquiryParams, sizeof(kInquiryParams), &cmdStatus, 1800) ||
-            cmdStatus != 0x00u) {
-            u8 pageOnly = 0x02u;
-            SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &pageOnly, 1, retryCancelEvt, retryCancelLen, 500);
-            g_drv.btStack.SetClassicInquiryActive(false);
-            LogError("[BT] HCI_Inquiry rechazo inicio (status=0x%02X).", static_cast<unsigned>(cmdStatus));
-            ShowConsoleNotification(LT(LT_BT_SCAN_ERROR));
-            InterlockedExchange(&g_drv.scanning, 0);
-            InterlockedExchange(&g_drv.recoverRequested, 1);
-            return;
+        outCmdStatus = 0xFFu;
+        if (!SendHciCommandAndWaitStatus(HCI_OP_INQUIRY_REQ, params, sizeof(params), &outCmdStatus, 1800) ||
+            outCmdStatus != 0x00u) {
+            return false;
         }
     }
 
-    BtDiscoveredDevice found[kMaxBtScanDevices];
-    int foundCount = 0;
-    memset(found, 0, sizeof(found));
-
-    bool inquiryComplete = false;
     DWORD elapsed = 0;
-    while (!inquiryComplete && elapsed < 14500) {
+    while (!outCompleted && elapsed < maxWaitMs) {
         if (InterlockedCompareExchange(&g_drv.removing, 0, 0) != 0 ||
             InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) != 0) {
             break;
@@ -2696,7 +2946,7 @@ static void RunBluetoothDiscoveryScan() {
             u8 dummyEvt[kHciEvtMaxBytes];
             u16 dummyLen = 0;
             SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, dummyEvt, dummyLen, 800);
-            inquiryComplete = true;
+            outCompleted = true;
             break;
         }
 
@@ -2715,7 +2965,7 @@ static void RunBluetoothDiscoveryScan() {
                     LeaveCriticalSection(&g_drv.lock);
                 }
             } else if (evt[0] == HCI_EVT_INQUIRY_COMPLETE) {
-                inquiryComplete = true;
+                outCompleted = true;
                 break;
             } else {
                 g_drv.btStack.OnHciEvent(evt, len);
@@ -2729,17 +2979,15 @@ static void RunBluetoothDiscoveryScan() {
             }
         }
         g_drv.btStack.Tick(25u);
-        if (!inquiryComplete) {
+        if (!outCompleted) {
             Sleep(25);
             elapsed += 25;
         }
     }
 
-    if (!inquiryComplete &&
+    if (!outCompleted &&
         InterlockedCompareExchange(&g_drv.removing, 0, 0) == 0 &&
         InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) == 0) {
-        LogError("[BT] Timeout en HCI_Inquiry; enviando HCI_Inquiry_Cancel.");
-        ShowConsoleNotification(LT(LT_BT_SCAN_TIMEOUT));
         InterlockedExchange(&g_drv.lastInquiryTimedOut, 1);
         u8 dummyEvt[kHciEvtMaxBytes];
         u16 dummyLen = 0;
@@ -2750,78 +2998,135 @@ static void RunBluetoothDiscoveryScan() {
     } else {
         InterlockedExchange(&g_drv.lastInquiryTimedOut, 0);
     }
+    return true;
+}
 
-    // Second pass: si el primer Inquiry (EIR) no encontro nada, cambiar a modo Standard (0x00)
-    // y reintentar 10.24 s (cubre dongles CSR8510 clon / antiguos que solo reportan resultados 0x02 estandar).
-    if (foundCount == 0 &&
+static void RunBluetoothDiscoveryScan() {
+    InterlockedExchange(&g_drv.scanCancelRequested, 0);
+
+    g_drv.diag.scanPass1Mode     = 0xFFu;
+    g_drv.diag.scanPass1CmdSt    = 0xFFu;
+    g_drv.diag.scanPass1Complete = 0u;
+    g_drv.diag.scanPass1Found    = 0;
+    g_drv.diag.scanPass2Mode     = 0xFFu;
+    g_drv.diag.scanPass2CmdSt    = 0xFFu;
+    g_drv.diag.scanPass2Complete = 0u;
+    g_drv.diag.scanPass2Found    = 0;
+    g_drv.diag.scanPass3Mode     = 0xFFu;
+    g_drv.diag.scanPass3CmdSt    = 0xFFu;
+    g_drv.diag.scanPass3Complete = 0u;
+    g_drv.diag.scanPass3Found    = 0;
+    g_drv.diag.scanBleStarted    = 0u;
+    g_drv.diag.scanBleFound      = 0;
+    g_drv.diag.scanTotalFound    = 0;
+
+    // 1. Asegurar pipes Interrupt IN (EP 0x81) y Bulk IN activos ANTES de cualquier comando HCI
+    if (InterlockedCompareExchange(&g_drv.intrArmed, 0, 0) == 0) {
+        InterlockedExchange(&g_drv.consecutiveIntrErrors, 0);
+        PostUsbDpcCallFromPassive(USB_DPC_OP_REARM_INTR, NULL, NULL);
+        Sleep(80);
+    }
+    if (g_drv.bulkInHandle != 0 && InterlockedCompareExchange(&g_drv.bulkInArmed, 0, 0) == 0) {
+        InterlockedExchange(&g_drv.consecutiveBulkInErrors, 0);
+        PostUsbDpcCallFromPassive(USB_DPC_OP_REARM_BULK, NULL, NULL);
+    }
+
+    // 2. Detener escaneo BLE solo si estaba activo (evita enviar 0x200C innecesario a clones BR/EDR)
+    g_drv.btStack.SetClassicInquiryActive(true);
+
+    // Si un escaneo previo expiró sin Inquiry Complete (0x01), cancelar limpiamente antes de relanzar
+    if (InterlockedExchange(&g_drv.lastInquiryTimedOut, 0) != 0) {
+        u8 cancelEvt[kHciEvtMaxBytes];
+        u16 cancelLen = 0;
+        SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, cancelEvt, cancelLen, 900);
+        Sleep(50);
+    }
+
+    FlushHciEvents();
+
+    // Limpiar filtros y desactivar Inquiry Scan local durante Inquiry maestro
+    {
+        u8 flt = 0x00u;
+        u8 scanOff = 0x00u;
+        u8 preEvt[kHciEvtMaxBytes];
+        u16 preLen = 0;
+        SendHciCommandAndWaitComplete(HCI_OP_SET_EVENT_FILTER, &flt, 1, preEvt, preLen, 600);
+        SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &scanOff, 1, preEvt, preLen, 600);
+    }
+
+    EnterCriticalSection(&g_drv.lock);
+    InterlockedExchange(&g_drv.discoveredCount, 0);
+    memset(g_drv.discovered, 0, sizeof(g_drv.discovered));
+    LeaveCriticalSection(&g_drv.lock);
+
+    const u8 pass1Mode = g_drv.eirMaskSupported ? g_drv.negotiatedInquiryMode
+                                                : ((g_drv.negotiatedInquiryMode == 0x02u) ? 0x01u : g_drv.negotiatedInquiryMode);
+    LogInfo("[BT] Iniciando escaneo Bluetooth (HCI_Inquiry ~10.24s, modo=0x%02X, max %d disp)...",
+            static_cast<unsigned>(pass1Mode), kMaxBtScanDevices);
+
+    BtDiscoveredDevice found[kMaxBtScanDevices];
+    int foundCount = 0;
+    memset(found, 0, sizeof(found));
+
+    // Pase 1: modo negociado (EIR 0x02 en BT 4/5, o RSSI 0x01 / Standard 0x00) durante 10.24 s (0x08)
+    u8 cmdStatus = 0xFFu;
+    bool inquiryComplete = false;
+    g_drv.diag.scanPass1Mode = pass1Mode;
+    if (!RunSingleInquiryPass(pass1Mode, 0x08u, 14500u, found, foundCount, cmdStatus, inquiryComplete)) {
+        g_drv.diag.scanPass1CmdSt = cmdStatus;
+        u8 pageOnly = 0x02u;
+        u8 postEvt[kHciEvtMaxBytes];
+        u16 postLen = 0;
+        SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &pageOnly, 1, postEvt, postLen, 500);
+        g_drv.btStack.SetClassicInquiryActive(false);
+        WriteBt360DiagLog("DISCOVERY_SCAN");
+        LogError("[BT] HCI_Inquiry rechazo inicio (status=0x%02X).", static_cast<unsigned>(cmdStatus));
+        ShowConsoleNotification(LT(LT_BT_SCAN_ERROR));
+        InterlockedExchange(&g_drv.scanning, 0);
+        InterlockedExchange(&g_drv.recoverRequested, 1);
+        return;
+    }
+    g_drv.diag.scanPass1CmdSt    = cmdStatus;
+    g_drv.diag.scanPass1Complete = inquiryComplete ? 1u : 0u;
+    g_drv.diag.scanPass1Found    = foundCount;
+
+    if (!inquiryComplete &&
+        InterlockedCompareExchange(&g_drv.removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) == 0) {
+        LogError("[BT] Timeout en HCI_Inquiry pase 1 (modo=0x%02X).", static_cast<unsigned>(pass1Mode));
+    }
+
+    // Pase 2: si el pase 1 (EIR 0x02) no encontró nada, probar modo RSSI (0x01) durante 6.4 s (0x05)
+    // (cubre clones CSR8510 / dongles que aceptan 0x02 pero no emiten eventos 0x2F).
+    if (foundCount == 0 && pass1Mode == 0x02u &&
         InterlockedCompareExchange(&g_drv.removing, 0, 0) == 0 &&
         InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) == 0 &&
         InterlockedCompareExchange(&g_drv.scanCancelRequested, 0, 0) == 0) {
-        LogInfo("[BT] Primer Inquiry sin resultados; segundo intento en modo Standard 0x00 (10.24 s)...");
-        {
-            u8 stdMode = 0x00u;
-            u8 modeEvt[kHciEvtMaxBytes];
-            u16 modeLen = 0;
-            SendHciCommandAndWaitComplete(HCI_OP_WRITE_INQUIRY_MODE, &stdMode, 1, modeEvt, modeLen, 700);
-        }
-        FlushHciEvents();
-        Sleep(200);
-        static const u8 kRetryParams[5] = { 0x33u, 0x8Bu, 0x9Eu, 0x08u, 0x00u };
-        u8 retryStatus = 0xFFu;
-        if (SendHciCommandAndWaitStatus(HCI_OP_INQUIRY_REQ, kRetryParams, sizeof(kRetryParams), &retryStatus, 1800) &&
-            retryStatus == 0x00u) {
-            bool retryComplete = false;
-            DWORD retryElapsed = 0;
-            while (!retryComplete && retryElapsed < 14500) {
-                if (InterlockedCompareExchange(&g_drv.removing, 0, 0) != 0 ||
-                    InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) != 0 ||
-                    InterlockedCompareExchange(&g_drv.scanCancelRequested, 0, 0) != 0) {
-                    u8 cancelEvt[kHciEvtMaxBytes];
-                    u16 cancelLen = 0;
-                    SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, cancelEvt, cancelLen, 800);
-                    break;
-                }
-                u8 evt[kHciEvtMaxBytes];
-                u16 len = 0;
-                while (PopHciEvent(evt, len, sizeof(evt))) {
-                    if (evt[0] == HCI_EVT_INQUIRY_RESULT ||
-                        evt[0] == HCI_EVT_INQUIRY_RESULT_RSSI ||
-                        evt[0] == HCI_EVT_EXT_INQUIRY_RESULT) {
-                        const int prevFound = foundCount;
-                        ParseInquiryEvent(evt, len, found, foundCount);
-                        if (foundCount >= prevFound && foundCount > 0) {
-                            EnterCriticalSection(&g_drv.lock);
-                            memcpy(g_drv.discovered, found, static_cast<size_t>(foundCount) * sizeof(BtDiscoveredDevice));
-                            InterlockedExchange(&g_drv.discoveredCount, static_cast<LONG>(foundCount));
-                            LeaveCriticalSection(&g_drv.lock);
-                        }
-                    } else if (evt[0] == HCI_EVT_INQUIRY_COMPLETE) {
-                        retryComplete = true;
-                        break;
-                    } else {
-                        g_drv.btStack.OnHciEvent(evt, len);
-                    }
-                }
-                {
-                    u8 acl[kAclMaxBytes];
-                    u16 aclLen = 0;
-                    while (PopAclPacket(acl, aclLen, sizeof(acl))) {
-                        g_drv.btStack.OnAclPacket(acl, aclLen);
-                    }
-                }
-                g_drv.btStack.Tick(25u);
-                if (!retryComplete) {
-                    Sleep(25);
-                    retryElapsed += 25;
-                }
-            }
-            if (!retryComplete) {
-                u8 cancelEvt[kHciEvtMaxBytes];
-                u16 cancelLen = 0;
-                SendHciCommandAndWaitComplete(HCI_OP_INQUIRY_CANCEL_REQ, NULL, 0, cancelEvt, cancelLen, 800);
-            }
-            InterlockedExchange(&g_drv.lastInquiryTimedOut, 0);
-        }
+        LogInfo("[BT] Pase 1 (EIR) sin resultados; pase 2 en modo RSSI 0x01 (6.4 s)...");
+        Sleep(150);
+        u8 p2St = 0xFFu;
+        bool p2Comp = false;
+        g_drv.diag.scanPass2Mode = 0x01u;
+        RunSingleInquiryPass(0x01u, 0x05u, 9500u, found, foundCount, p2St, p2Comp);
+        g_drv.diag.scanPass2CmdSt    = p2St;
+        g_drv.diag.scanPass2Complete = p2Comp ? 1u : 0u;
+        g_drv.diag.scanPass2Found    = foundCount;
+    }
+
+    // Pase 3: si aún hay 0 resultados y no hemos probado Standard (0x00), probar Standard (0x00) 5.12 s (0x04)
+    if (foundCount == 0 && pass1Mode != 0x00u &&
+        InterlockedCompareExchange(&g_drv.removing, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_drv.shuttingDown, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_drv.scanCancelRequested, 0, 0) == 0) {
+        LogInfo("[BT] Sin resultados en RSSI/EIR; pase 3 en modo Standard 0x00 (5.12 s)...");
+        Sleep(150);
+        u8 p3St = 0xFFu;
+        bool p3Comp = false;
+        g_drv.diag.scanPass3Mode = 0x00u;
+        RunSingleInquiryPass(0x00u, 0x04u, 8000u, found, foundCount, p3St, p3Comp);
+        g_drv.diag.scanPass3CmdSt    = p3St;
+        g_drv.diag.scanPass3Complete = p3Comp ? 1u : 0u;
+        g_drv.diag.scanPass3Found    = foundCount;
     }
 
     // Obtener nombre legible vía HCI_Remote_Name_Request (0x0419) para los que no vinieron con EIR
@@ -2849,6 +3154,7 @@ static void RunBluetoothDiscoveryScan() {
         InterlockedCompareExchange(&g_drv.scanCancelRequested, 0, 0) == 0) {
         BleLink_StartScan();
         if (BleLink_IsScanning()) {
+            g_drv.diag.scanBleStarted = 1u;
             DWORD bleElapsed = 0;
             while (bleElapsed < 2000u &&
                    InterlockedCompareExchange(&g_drv.removing, 0, 0) == 0 &&
@@ -2875,6 +3181,7 @@ static void RunBluetoothDiscoveryScan() {
             BleLink_StopScan();
 
             const int bleTotal = BleLink_GetFoundCount();
+            g_drv.diag.scanBleFound = bleTotal;
             for (int b = 0; b < bleTotal; ++b) {
                 const BleAdvInfo* adv = BleLink_GetFound(b);
                 if (!adv || (!adv->hasHidService && !adv->hasName)) {
@@ -2899,6 +3206,8 @@ static void RunBluetoothDiscoveryScan() {
         }
     }
 
+    g_drv.diag.scanTotalFound = foundCount;
+
     EnterCriticalSection(&g_drv.lock);
     if (foundCount > 0) {
         memcpy(g_drv.discovered, found, static_cast<size_t>(foundCount) * sizeof(BtDiscoveredDevice));
@@ -2913,6 +3222,7 @@ static void RunBluetoothDiscoveryScan() {
         u16 postLen = 0;
         SendHciCommandAndWaitComplete(HCI_OP_WRITE_SCAN_ENABLE, &pageOnly, 1, postEvt, postLen, 500);
     }
+    WriteBt360DiagLog("DISCOVERY_SCAN");
     LogInfo("[BT] Escaneo Bluetooth completado. Total dispositivos: %d.", foundCount);
 
     wchar_t toast[96];

@@ -6,7 +6,11 @@ REM Script de compilacion con Xbox 360 SDK (XDK 21256.3)
 REM Plugin unificado v1.3.0: Pico4XInputPlugin + BT360 (AnyLink360) + X360REMAP
 REM ============================================================================
 if "%XEDK%"=="" (
-    if exist "C:\Users\acles007\Documents\edgar\xbox360_4xinput_plugin\XDK_extracted\XDK" (
+    if exist "%~dp0..\XDK_extracted\XDK" (
+        set "XEDK=%~dp0..\XDK_extracted\XDK"
+    ) else if exist "%~dp0..\xbox360_4xinput_plugin\XDK_extracted\XDK" (
+        set "XEDK=%~dp0..\xbox360_4xinput_plugin\XDK_extracted\XDK"
+    ) else if exist "C:\Users\acles007\Documents\edgar\xbox360_4xinput_plugin\XDK_extracted\XDK" (
         set "XEDK=C:\Users\acles007\Documents\edgar\xbox360_4xinput_plugin\XDK_extracted\XDK"
     ) else if exist "C:\Program Files (x86)\Microsoft Xbox 360 SDK" (
         set "XEDK=C:\Program Files (x86)\Microsoft Xbox 360 SDK"

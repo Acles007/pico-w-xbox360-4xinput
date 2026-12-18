@@ -2,6 +2,23 @@
 
 Todas las novedades relevantes de este proyecto se documentan aquí siguiendo versionado semántico.
 
+## [v1.3.4] - 2026-12-18
+
+### Corregido y Mejorado (Emparejamiento Multi-Mando en Pi Pico W + Escaneo USB-HCI de BT360)
+- **Pi Pico W — Emparejamiento de 2.º / 3.º / 4.º mando nuevo sin desconectar los mandos activos (`firmware-pico-w/src/bluepad32_xinput_bridge.c`):**
+  - Resuelto el bloqueo que impedía vincular mandos nuevos mientras había `1..3` mandos conectados (anteriormente la ventana inicial cerraba a los `90 s` sin indicador visual ni forma fiable de reabrirla).
+  - **Activación dual de modo emparejamiento (`60 s`, solo si hay `< 4` slots ocupados):**
+    - **Botón físico `BOOTSEL` de la Pico W:** leído desde SRAM (`__no_inline_not_in_flash_func`, ~10 µs sin llamadas a Flash, debounce de 2 muestras cada `80 ms` solo con `1..3` mandos conectados).
+    - **Combo desde cualquier mando conectado:** mantener **`LB + RB + Back + Start`** (`L1 + R1 + Select/Share + Start`) durante **`1.5 s`**, con confirmación háptica diferenciada (vibración media al abrir, pulso corto al cancelar).
+  - **Indicador LED distintivo y cero latencia en partida:** parpadeo lento (`400 ms`) con `0` mandos, **LED fijo** con `1..4` mandos en juego normal (Inquiry/BLE Scan apagados → cero latencia, `Page Scan` activo para reconexión instantánea), **parpadeo rápido (`150 ms`)** durante la ventana de emparejamiento de `60 s`, cerrándose automáticamente al conectarse el nuevo mando.
+  - Intactos el contrato USB `64 B` a `1000 Hz`, el guardado de Link Keys en Flash y el auto-replug `_host_polled_ep_in`.
+- **BT360 / `AnyLink 360 Manager` — Corrección de 4 causas raíz del escaneo Bluetooth en `0` dispositivos (`bt360/usb_bt_driver.cpp`, `bt360/ble_link.cpp`):**
+  - Restaurado el guard `!g_scanning` en `BleLink_StopScan()` y rearmado de `EP Interrupt IN` **antes** de `SetClassicInquiryActive(true)` para evitar `HCI_LE_Set_Scan_Enable(0,0)` innecesarios (`0x0C Command Disallowed`) en dongles BR/EDR o clones CSR8510.
+  - Corregido `OnInterruptCompleteCb()` para distinguir paquetes ZLP (`status == 0xC0050003` + `rawLen == 0` → `rxLen = 0`) frente a paquetes llenos (`status == 0` → `maxPkt`), evitando inyectar 16 bytes de ceros en medio del reensamblador `evtAccum`.
+  - Alineado `HCI_Set_Event_Mask` (4 niveles con `kBredrEirEventMask` y flag `eirMaskSupported`) con `HCI_Write_Inquiry_Mode` e implementado escaneo automático en **3 pases**: modo negociado (`10.24 s`) → RSSI `0x01` (`6.4 s`) → Standard `0x00` (`5.12 s`) + ventana BLE dedicada (`2.0 s`).
+  - Corregidos los offsets SoA (arrays paralelos de Bluetooth Core Spec `7.7.2` / `7.7.33`) en `ParseInquiryEvent()` para `0x02` y `0x22` cuando `num > 1`.
+  - Añadida telemetría diagnóstica segura (`WriteBt360DiagLog`) únicamente sobre `Hdd:\Pico4XInput_bt360_diag.log` (nunca `Usb0..Usb3`) para registrar `VID/PID`, respuestas de `HCI_INIT` y muestras crudas de `OnInterruptCompleteCb`.
+
 ## [v1.3.3] - 2026-12-13
 
 ### Corregido (Crasheos en Aurora / `ABadAvatar`, saturación USB en arranque, Cold-Boot del dongle BT y escaneo Bluetooth con 0 dispositivos)

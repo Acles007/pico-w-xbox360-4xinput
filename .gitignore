@@ -2,6 +2,13 @@
 build/
 **/build/
 releases/**/*.uf2
+releases/**/*.zip
+
+# Local full SDK / toolchain workspaces moved inside repo (never commit)
+pico_bluepad32_4xinput/
+xbox360_4xinput_plugin/
+
+# Legacy nested SDK exclusions
 firmware-pico-w/pico-sdk/
 firmware-pico-w/bluepad32/
 firmware-pico-w/tools/
@@ -13,6 +20,7 @@ xbox360-plugin/*.pdb
 xbox360-plugin/*.obj
 !xbox360-plugin/xkelib/*.lib
 !xbox360-plugin/xkelib/*.exp
+
 *.tmp
 *.log
 .DS_Store

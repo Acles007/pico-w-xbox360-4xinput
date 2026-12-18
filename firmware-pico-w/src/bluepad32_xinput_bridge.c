@@ -3,11 +3,21 @@
 #include <string.h>
 #include <btstack.h>
 #include <btstack_run_loop.h>
+#include <hardware/gpio.h>
+#include <hardware/structs/ioqspi.h>
+#include <hardware/structs/sio.h>
+#include <hardware/sync.h>
 #include <pico/cyw43_arch.h>
 #include <pico/platform.h>
 #include <pico/time.h>
 
 #include "sdkconfig.h"
+
+#define PAIRING_WINDOW_MS           60000u  // Ventana temporal de 60 s para vincular 2.º/3.º/4.º mando
+#define PAIRING_COMBO_HOLD_MS       1500u   // Mantener LB + RB + Back + Start durante 1.5 s
+#define LED_BLINK_IDLE_MS           400u    // 0 mandos: parpadeo lento (emparejamiento abierto)
+#define LED_BLINK_PAIRING_MS        150u    // 1..3 mandos + modo emparejamiento: parpadeo rápido
+#define BOOTSEL_POLL_MS             80u     // Sondeo seguro de BOOTSEL (solo con 1..3 mandos)
 
 #ifndef CONFIG_BLUEPAD32_PLATFORM_CUSTOM
 #error "Pico W must use CONFIG_BLUEPAD32_PLATFORM_CUSTOM"
@@ -24,11 +34,17 @@ static uint8_t                g_connected_count = 0;
 
 static btstack_timer_source_t g_led_blink_timer;
 static bool                   g_led_toggle = false;
+static int8_t                 g_led_state  = -1;
+
+static btstack_timer_source_t g_bootsel_timer;
+static uint8_t                g_bootsel_debounce_cnt = 0;
+static bool                   g_bootsel_latched      = false;
 
 static btstack_timer_source_t g_ready_feedback_timers[CFG_TUD_XINPUT];
 static volatile bool          g_hub_report_dirty = false;
 static btstack_timer_source_t g_scan_window_timer;
-static bool                   g_scan_window_active = true;
+static bool                   g_scan_window_active    = true;
+static bool                   g_pairing_window_active = false;
 static uint32_t               g_combo_hold_start_ms[CFG_TUD_XINPUT];
 static bool                   g_combo_pairing_latched[CFG_TUD_XINPUT];
 static uint8_t                g_last_rumble_strong[CFG_TUD_XINPUT];
@@ -165,16 +181,57 @@ static void update_connected_count(void) {
     g_connected_count = cnt;
 }
 
+static void set_status_led(bool on) {
+    int8_t desired = on ? 1 : 0;
+    if (g_led_state != desired) {
+        g_led_state = desired;
+        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, desired);
+    }
+}
+
 static void status_led_timer_handler(btstack_timer_source_t* ts) {
-    if (g_connected_count > 0) {
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
-    } else {
+    uint32_t next_ms = LED_BLINK_IDLE_MS;
+
+    if (g_connected_count == 0) {
+        // 0 mandos: parpadeo lento (emparejamiento abierto permanente)
         g_led_toggle = !g_led_toggle;
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, g_led_toggle ? 1 : 0);
+        set_status_led(g_led_toggle);
+        next_ms = LED_BLINK_IDLE_MS;
+    } else if (g_connected_count < CFG_TUD_XINPUT && g_pairing_window_active) {
+        // 1..3 mandos + modo emparejamiento activo: parpadeo rápido distintivo
+        g_led_toggle = !g_led_toggle;
+        set_status_led(g_led_toggle);
+        next_ms = LED_BLINK_PAIRING_MS;
+    } else {
+        // 1..3 mandos en juego normal o 4 mandos conectados: LED fijo encendido
+        g_led_toggle = true;
+        set_status_led(true);
+        next_ms = LED_BLINK_IDLE_MS;
     }
 
-    btstack_run_loop_set_timer(ts, 400);
+    btstack_run_loop_set_timer(ts, next_ms);
     btstack_run_loop_add_timer(ts);
+}
+
+static void refresh_status_led(void) {
+    btstack_run_loop_remove_timer(&g_led_blink_timer);
+    btstack_run_loop_set_timer_handler(&g_led_blink_timer, status_led_timer_handler);
+
+    if (g_connected_count == 0) {
+        g_led_toggle = !g_led_toggle;
+        set_status_led(g_led_toggle);
+        btstack_run_loop_set_timer(&g_led_blink_timer, LED_BLINK_IDLE_MS);
+    } else if (g_connected_count < CFG_TUD_XINPUT && g_pairing_window_active) {
+        g_led_toggle = false;
+        set_status_led(false);
+        btstack_run_loop_set_timer(&g_led_blink_timer, LED_BLINK_PAIRING_MS);
+    } else {
+        g_led_toggle = true;
+        set_status_led(true);
+        btstack_run_loop_set_timer(&g_led_blink_timer, LED_BLINK_IDLE_MS);
+    }
+
+    btstack_run_loop_add_timer(&g_led_blink_timer);
 }
 
 //--------------------------------------------------------------------+
@@ -213,7 +270,9 @@ static void enqueue_disable_sniff_policy(hci_con_handle_t handle) {
     flush_pending_link_policy();
 }
 
-static void open_pairing_scan_window(uint32_t duration_ms);
+static void open_pairing_mode(uint32_t duration_ms);
+static void close_pairing_mode(void);
+static void toggle_pairing_mode(int trigger_slot);
 
 static bool is_acl_addr_active(const bd_addr_t addr) {
     for (uint8_t i = 0; i < MAX_TRACKED_ACL_CONNS; i++) {
@@ -466,11 +525,10 @@ static void ready_feedback_timer_handler(btstack_timer_source_t* ts) {
 
 static void scan_window_timer_handler(btstack_timer_source_t* ts) {
     ARG_UNUSED(ts);
-    // Detener Inquiry/BLE scan mientras hay mandos jugando: libera 100% del radio CYW43439
-    // (Page Scan sigue activo para reconectar mandos ya guardados como PS3/PS4/Switch/Wii).
-    if (g_connected_count > 0 && g_scan_window_active) {
-        g_scan_window_active = false;
-        uni_bt_stop_scanning_safe();
+    // Expiró la ventana temporal de emparejamiento (60 s): cerrar Inquiry/BLE scan
+    // para devolver 100% del radio CYW43439 a cero latencia (Page Scan sigue activo).
+    if (g_connected_count > 0) {
+        close_pairing_mode();
     }
 }
 
@@ -481,14 +539,103 @@ static void schedule_scan_auto_stop(uint32_t timeout_ms) {
     btstack_run_loop_add_timer(&g_scan_window_timer);
 }
 
-static void open_pairing_scan_window(uint32_t duration_ms) {
-    g_scan_window_active = true;
+static void open_pairing_mode(uint32_t duration_ms) {
+    if (g_connected_count >= CFG_TUD_XINPUT) {
+        return;
+    }
+
+    g_scan_window_active    = true;
+    g_pairing_window_active = (g_connected_count > 0);
     uni_bt_start_scanning_and_autoconnect_safe();
-    if (duration_ms > 0) {
+
+    if (g_connected_count > 0 && duration_ms > 0) {
         schedule_scan_auto_stop(duration_ms);
     } else {
         btstack_run_loop_remove_timer(&g_scan_window_timer);
     }
+
+    refresh_status_led();
+}
+
+static void close_pairing_mode(void) {
+    btstack_run_loop_remove_timer(&g_scan_window_timer);
+    g_pairing_window_active = false;
+
+    if (g_connected_count > 0) {
+        g_scan_window_active = false;
+        uni_bt_stop_scanning_safe();
+    }
+
+    refresh_status_led();
+}
+
+static void toggle_pairing_mode(int trigger_slot) {
+    if (g_connected_count == 0 || g_connected_count >= CFG_TUD_XINPUT) {
+        return;
+    }
+
+    uni_hid_device_t* d = (trigger_slot >= 0 && trigger_slot < CFG_TUD_XINPUT)
+                              ? g_slot_devices[trigger_slot]
+                              : NULL;
+
+    if (g_pairing_window_active) {
+        close_pairing_mode();
+        if (d && d->report_parser.play_dual_rumble != NULL) {
+            d->report_parser.play_dual_rumble(d, 0, 60, 70, 0);
+        }
+    } else {
+        open_pairing_mode(PAIRING_WINDOW_MS);
+        if (d && d->report_parser.play_dual_rumble != NULL) {
+            d->report_parser.play_dual_rumble(d, 0, 140, 110, 110);
+        }
+    }
+}
+
+// Lectura segura del botón físico BOOTSEL en RP2040/Pico W (Core 0 único, sin Core 1):
+// Reside 100% en SRAM sin llamadas a Flash y deshabilita IRQs solo ~10 us.
+static bool __no_inline_not_in_flash_func(read_bootsel_button)(void) {
+    const uint CS_PIN_INDEX = 1;
+    uint32_t flags = save_and_disable_interrupts();
+
+    hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
+                    GPIO_OVERRIDE_LOW << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
+
+    for (volatile int i = 0; i < 400; ++i) {
+        __asm volatile("nop");
+    }
+
+    bool pressed = !(sio_hw->gpio_hi_in & (1u << CS_PIN_INDEX));
+
+    hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
+                    GPIO_OVERRIDE_NORMAL << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
+
+    restore_interrupts(flags);
+    return pressed;
+}
+
+static void bootsel_poll_timer_handler(btstack_timer_source_t* ts) {
+    // Sondear BOOTSEL únicamente cuando hay 1..3 mandos conectados (slots libres disponibles)
+    if (g_connected_count > 0 && g_connected_count < CFG_TUD_XINPUT) {
+        if (read_bootsel_button()) {
+            if (!g_bootsel_latched) {
+                if (++g_bootsel_debounce_cnt >= 2u) {
+                    g_bootsel_latched = true;
+                    toggle_pairing_mode(-1);
+                }
+            }
+        } else {
+            g_bootsel_debounce_cnt = 0;
+            g_bootsel_latched      = false;
+        }
+    } else {
+        g_bootsel_debounce_cnt = 0;
+        g_bootsel_latched      = false;
+    }
+
+    btstack_run_loop_set_timer(ts, BOOTSEL_POLL_MS);
+    btstack_run_loop_add_timer(ts);
 }
 
 static void bp32_plat_init(int argc, const char** argv) {
@@ -512,14 +659,17 @@ static void bp32_plat_on_init_complete(void) {
     g_hci_event_callback.callback = &bt_hci_event_handler;
     hci_add_event_handler(&g_hci_event_callback);
 
-    // Listar claves guardadas en Flash y arrancar escaneo inicial
-    g_scan_window_active = true;
+    // Listar claves guardadas en Flash y arrancar escaneo inicial (0 mandos = emparejamiento abierto)
+    g_scan_window_active    = true;
+    g_pairing_window_active = false;
     uni_bt_list_keys_unsafe();
     uni_bt_start_scanning_and_autoconnect_unsafe();
 
-    btstack_run_loop_set_timer_handler(&g_led_blink_timer, status_led_timer_handler);
-    btstack_run_loop_set_timer(&g_led_blink_timer, 400);
-    btstack_run_loop_add_timer(&g_led_blink_timer);
+    refresh_status_led();
+
+    btstack_run_loop_set_timer_handler(&g_bootsel_timer, bootsel_poll_timer_handler);
+    btstack_run_loop_set_timer(&g_bootsel_timer, BOOTSEL_POLL_MS);
+    btstack_run_loop_add_timer(&g_bootsel_timer);
 }
 
 static uni_error_t bp32_plat_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
@@ -579,15 +729,10 @@ static uni_error_t bp32_plat_on_device_ready(uni_hid_device_t* d) {
     btstack_run_loop_set_timer(&g_ready_feedback_timers[slot], ready_delay_ms);
     btstack_run_loop_add_timer(&g_ready_feedback_timers[slot]);
 
-    if (g_connected_count >= CFG_TUD_XINPUT) {
-        btstack_run_loop_remove_timer(&g_scan_window_timer);
-        g_scan_window_active = false;
-        uni_bt_stop_scanning_safe();
-    } else {
-        // Mantener ventana de 90 s tras conectar cada mando para vincular los 4 mandos sin prisas;
-        // pasado ese tiempo en partida, silenciar Inquiry/BLE scan para dedicar 100% del radio CYW43439 a cero lag.
-        schedule_scan_auto_stop(90000);
-    }
+    // Al conectarse cualquier mando, cerrar Inquiry/BLE scan de inmediato para dedicar 100% del radio
+    // CYW43439 a cero latencia (Page Scan sigue activo para mandos ya vinculados; nuevos mandos se
+    // vinculan abriendo la ventana de 60 s con BOOTSEL o LB+RB+Back+Start durante 1.5 s).
+    close_pairing_mode();
 
     return UNI_ERROR_SUCCESS;
 }
@@ -612,11 +757,12 @@ static void bp32_plat_on_device_disconnected(uni_hid_device_t* d) {
         bp32_xinput_flush_dirty_hub();
     }
 
-    // Reabrir ventana de escaneo si queda cualquier slot libre (permanente con 0 mandos, 90 s si ya hay otros conectados)
+    // Con 0 mandos: reabrir emparejamiento permanente (parpadeo lento).
+    // Con 1..3 mandos: conservar modo actual sin inyectar Inquiry Scan durante partida.
     if (g_connected_count == 0) {
-        open_pairing_scan_window(0);
-    } else if (g_connected_count < CFG_TUD_XINPUT) {
-        open_pairing_scan_window(90000);
+        open_pairing_mode(0);
+    } else {
+        refresh_status_led();
     }
 }
 
@@ -689,18 +835,19 @@ static void __not_in_flash_func(bp32_plat_on_controller_data)(uni_hid_device_t* 
         }
     }
 
-    // Atajo para abrir emparejamiento de nuevos mandos (Select/Share/Back + Start mantenidos 800 ms)
-    if ((rep.buttons_0 & (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) == (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) {
+    // Atajo para activar/desactivar Modo Emparejamiento (60 s) con 1..3 mandos conectados:
+    // mantener LB + RB + Back + Start (L1 + R1 + Select/Share + Start) durante 1.5 s.
+    if (((rep.buttons_0 & (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) ==
+         (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) &&
+        ((rep.buttons_1 & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) ==
+         (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))) {
         uint32_t now_ms = to_ms_since_boot(get_absolute_time());
         if (g_combo_hold_start_ms[slot] == 0) {
             g_combo_hold_start_ms[slot] = now_ms ? now_ms : 1;
-        } else if (!g_combo_pairing_latched[slot] && (now_ms - g_combo_hold_start_ms[slot]) >= 800u) {
+        } else if (!g_combo_pairing_latched[slot] && (now_ms - g_combo_hold_start_ms[slot]) >= PAIRING_COMBO_HOLD_MS) {
             g_combo_pairing_latched[slot] = true;
-            if (g_connected_count < CFG_TUD_XINPUT) {
-                open_pairing_scan_window(30000);
-                if (d->report_parser.play_dual_rumble != NULL) {
-                    d->report_parser.play_dual_rumble(d, 0, 80, 90, 90);
-                }
+            if (g_connected_count > 0 && g_connected_count < CFG_TUD_XINPUT) {
+                toggle_pairing_mode(slot);
             }
         }
     } else {
@@ -745,10 +892,14 @@ void bp32_xinput_bridge_init(void) {
     memset(g_last_led_mask, 0xFF, sizeof(g_last_led_mask));
     memset(g_acl_conns, 0, sizeof(g_acl_conns));
     memset(g_local_bt_mac, 0, sizeof(g_local_bt_mac));
-    g_local_bt_mac_valid   = false;
-    g_mac_frame_part       = 0;
-    g_hub_report_dirty     = false;
-    g_pending_policy_count = 0;
+    g_local_bt_mac_valid    = false;
+    g_mac_frame_part        = 0;
+    g_hub_report_dirty      = false;
+    g_pending_policy_count  = 0;
+    g_led_state             = -1;
+    g_pairing_window_active = false;
+    g_bootsel_debounce_cnt  = 0;
+    g_bootsel_latched       = false;
 }
 
 struct uni_platform* bp32_xinput_get_platform(void) {

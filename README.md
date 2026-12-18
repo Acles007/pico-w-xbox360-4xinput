@@ -1,4 +1,4 @@
-# Pico4XInputPlugin Unificado para Xbox 360 (v1.3.3)
+# Pico4XInputPlugin Unificado para Xbox 360 (v1.3.4)
 **Pico W 4-Player Hub (`1000 Hz`) + BT360 (`AnyLink 360 v2.0`) + `X360REMAP` en un único `.xex`**
 
 Unifica tres subsistemas independientes y aislados dentro de un solo plugin **`Pico4XInputPlugin.xex`** (`load address = 0x91A00000`) para **Xbox 360** (`ABadAvatar 17559` / `XeUnshackle` / RGH / JTAG + servidores stealth como **`xbGuard`** + inicio automático en **Aurora**):
@@ -7,11 +7,14 @@ Unifica tres subsistemas independientes y aislados dentro de un solo plugin **`P
 2. **BT360 / AnyLink 360 (`0xE0/0x01/0x01`):** Activo **solo cuando se detecta un adaptador USB Bluetooth**, compatible con su app **`AnyLink 360 Manager v2.0`** para audio Bluetooth A2DP (bocinas como *UE Wonderboom 2* y audífonos) y mandos Bluetooth directos sin Pico W.
 3. **X360REMAP (USB HID Cableado):** Activo bajo demanda para **teclados USB (WASD + flechas + NKRO)**, ratones y mandos USB cableados en Aurora y juegos.
 
-> **Novedades clave en `v1.3.3`:**
-> - **Cero crasheos en arranque y en Aurora bajo `ABadAvatar` (liberación por USB):** Eliminado el sondeo invasivo `ProbeAndAttachColdBootDongle` (que secuestraba `EP0` de la Pico W y teclados USB corrompiendo la pila en el DPC OHCI), eliminados los parches `.text` sin flush de caché de instrucciones (`icbi`) sobre `xboxkrnl.exe`/`xam.xex`, suprimida toda escritura de logs/locks sobre `Usb0:` y escalonado el arranque (`2.2 s` Pico W → `3.7 s` X360REMAP → `5.5 s` BT360).
-> - **Serialización USBD en DPC CPU 2:** Todas las transferencias asíncronas USB de BT360 se despachan mediante `KeInsertQueueDpc` al procesador DPC de USBD (`CPU 2`), eliminando colisiones en la lista global `qTD` con la Pico W o teclados USB.
-> - **Detección Cold-Boot real del adaptador Bluetooth USB:** Implementada re-oferta quirúrgica única mediante `UsbdTitleDriverResetAllUnrecognizedPorts` (ordinal `890`) tras estabilizarse Aurora, detectando el dongle Bluetooth desde el encendido sin desconectar ni tocar unidades `Usb:`, Wi-Fi, Pico W ni teclados.
-> - **Escaneo Bluetooth reparado (bocinas A2DP y mandos BT/BLE):** Añadida invalidación explícita de líneas de caché L2 Xenon de `128 bytes` (`__dcbf` + `__sync`) en buffers DMA, reparada la recepción de paquetes USB completos de `16 B` (`Inquiry Result` y `Extended Inquiry Result` de `257 B` usados por *UE Wonderboom 2*) y eliminada la contención RF del escaneo BLE durante `HCI_Inquiry`.
+> **Novedades clave en `v1.3.4`:**
+> - **Pi Pico W — Emparejamiento de 2.º / 3.º / 4.º mando sin desconectar los activos (`.uf2`):** Cuando ya hay `1..3` mandos jugando (LED encendido fijo y cero latencia porque Inquiry/BLE Scan permanecen apagados), ahora puedes abrir una ventana temporal de emparejamiento de **`60 s`** pulsando el **botón físico `BOOTSEL`** de la Pico W o manteniendo **`LB + RB + Back + Start`** (`L1 + R1 + Select/Share + Start`) durante **`1.5 s`** en cualquier mando conectado (confirmación háptica + LED en **parpadeo rápido de `150 ms`**). Al vincularse el nuevo mando, la ventana se cierra sola y el LED vuelve a fijo conservando intactas todas las claves en Flash.
+> - **BT360 / AnyLink 360 — Corrección de 4 causas raíz del escaneo Bluetooth en `0` dispositivos (`.xex`):**
+>   - Restaurado el guard `!g_scanning` en `BleLink_StopScan()` y rearmado de `EP Interrupt IN` antes de `SetClassicInquiryActive(true)` para evitar `Command Disallowed` en dongles BR/EDR y clones CSR8510.
+>   - Corregido el manejo de paquetes ZLP (`status == 0xC0050003` + `rawLen == 0`) en `OnInterruptCompleteCb()` para no corromper el reensamblador de eventos `Inquiry Result` / `EIR` (`257 B`).
+>   - Alineado `HCI_Set_Event_Mask` (4 niveles con `kBredrEirEventMask`) con `HCI_Write_Inquiry_Mode` y añadido escaneo automático en **3 pases** (`modo negociado` `10.24 s` → `RSSI 0x01` `6.4 s` → `Standard 0x00` `5.12 s` + ventana BLE `2.0 s`).
+>   - Corregidos los offsets SoA en `ParseInquiryEvent()` para `0x02` y `0x22` cuando hay múltiples respuestas (`num > 1`).
+> - **Telemetría diagnóstica segura en `Hdd:`:** Si algún dongle específico siguiera devolviendo `0` dispositivos, `BT360` registra el diagnóstico (`VID/PID`, `HCI_INIT` y muestras crudas de `OnInterruptCompleteCb`) exclusivamente en `Hdd:\Pico4XInput_bt360_diag.log` (nunca en `Usb0..Usb3`).
 
 ---
 
@@ -21,16 +24,17 @@ Unifica tres subsistemas independientes y aislados dentro de un solo plugin **`P
 | :--- | :--- |
 | `Pico4XInputPlugin/` | Código fuente unificado C++ PowerPC (`UsbdSecPatchPlugin` + `bt360/` + `x360remap/`, XDK `21256.3`). |
 | `firmware-pico-w/` | Código fuente en C para Raspberry Pi Pico W (`Pico SDK` + `Bluepad32` + Hub HID 64B a `1000 Hz` en SRAM). |
-| `releases/v1.3.3/` | Binarios listos para consola y Pico W (también adjuntos en **GitHub Releases `v1.3.3`**). |
+| `releases/v1.3.4/` | Binarios listos para consola y Pico W (también adjuntos en **GitHub Releases `v1.3.4`**). |
 
 ---
 
-## Instalación Rápida (`v1.3.3`)
+## Instalación Rápida (`v1.3.4`)
 
 1. **Plugin en Xbox 360 (`Pico4XInputPlugin.xex`):**
-   - Descarga `Pico4XInputPlugin.xex` de **GitHub Releases (`v1.3.3`)** y reemplázalo en tu `Hdd:\` o `Usb:\` configurado en `launch.ini`.
-   - *(La Raspberry Pi Pico W usa el mismo `pico_bluepad32_4xinput.uf2` incluido en el release `v1.3.3`; si ya flasheaste `v1.3.2`, no necesitas reflashearla).*
-2. **App `AnyLink 360 Manager v2.0` (solo para adaptador USB Bluetooth / BT360):**
+   - Descarga `Pico4XInputPlugin.xex` de **GitHub Releases (`v1.3.4`)** y reemplázalo en tu `Hdd:\` o `Usb:\` configurado en `launch.ini`.
+2. **Firmware Raspberry Pi Pico W (`pico_bluepad32_4xinput.uf2`):**
+   - **Obligatorio actualizar en `v1.3.4`** para activar el emparejamiento de 2.º/3.º/4.º mando por botón `BOOTSEL` o combo `LB + RB + Back + Start` (`1.5 s`). Conecta la Pico W al PC manteniendo `BOOTSEL` y copia `pico_bluepad32_4xinput.uf2` a la unidad `RPI-RP2`.
+3. **App `AnyLink 360 Manager v2.0` (solo para adaptador USB Bluetooth / BT360):**
    - Es la misma app `AnyLink360_Manager_v2.0.zip`; extráela en `Hdd:\Apps\AnyLink360\` para escanear y vincular bocinas/audífonos Bluetooth A2DP o mandos con tu adaptador USB Bluetooth (la Pi Pico W funciona de forma 100% directa e independiente sin pasar por la app).
 
 ---

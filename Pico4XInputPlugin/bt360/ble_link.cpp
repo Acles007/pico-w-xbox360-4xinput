@@ -71,7 +71,7 @@ void BleLink_StartScan() {
 }
 
 void BleLink_StopScan() {
-    if (!g_sendHciCmd) {
+    if (!g_sendHciCmd || !g_scanning) {
         g_scanning = false;
         return;
     }
@@ -80,7 +80,7 @@ void BleLink_StopScan() {
         u8 evt[64];
         u16 evtLen = 0;
         g_sendHciCmdWait(HCI_OP_LE_SET_SCAN_ENABLE, enable, sizeof(enable), evt, sizeof(evt), &evtLen, 400u);
-    } else if (g_scanning) {
+    } else {
         g_sendHciCmd(HCI_OP_LE_SET_SCAN_ENABLE, enable, sizeof(enable));
     }
     g_scanning = false;
